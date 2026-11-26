@@ -1,19 +1,361 @@
-const app=document.querySelector('#app'),nav=document.querySelector('#nav');let me=null, cache={};
-const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const money=v=>new Intl.NumberFormat('en-ZA',{style:'currency',currency:'ZAR'}).format(v/100);const when=v=>esc(String(v).replace('T',' '));const field=(name,label,type='text',extra='')=>`<label>${label}<input name="${name}" type="${type}" ${extra} required></label>`;const opt=(name,label,values)=>`<label>${label}<select name="${name}">${values.map(v=>`<option>${esc(v)}</option>`).join('')}</select></label>`;const form=(endpoint,content,label)=>`<form data-endpoint="${endpoint}">${content}<button>${label}</button></form>`;const act=(endpoint,id,action,label=action)=>`<button class="secondary" data-action="${endpoint}" data-id="${id}" data-value="${action}">${label}</button>`;const hidden=(n,v)=>`<input type="hidden" name="${n}" value="${esc(v)}">`;const routeFields=()=>`<div class="grid">${field('origin','Leaving from')}${field('destination','Going to')}${field('departure','Departure (SAST)','datetime-local')}${field('seats','Passenger seats','number','min="1" max="22" value="1"')}</div>`;const guest=()=>me?'':field('name','Full name')+field('phone','Mobile number','tel');
-async function api(path,body){let r=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
-function notify(t){const e=document.querySelector('#toast');e.textContent=t;e.style.display='block';clearTimeout(e.timer);e.timer=setTimeout(()=>e.style.display='none',5000)}
-function navigation(){nav.innerHTML=`<a href="#home">Find a ride</a><a href="#request">Request a lift</a><a href="#offer">Offer a ride</a><a href="#guest">Track booking</a>${me?`<a href="#dashboard">Dashboard</a>${me.role==='admin'?'<a href="#admin">Verification admin</a>':''}<button class="secondary" data-action="logout">Sign out</button>`:'<a href="#login">Sign in</a><a href="#register">Register</a>'}`}
-function tripCard(t){return `<article class="card"><div class="row"><span class="pill">${esc(t.kind)}</span><span class="pill">Manual approval current</span></div><p class="route">${esc(t.origin)} → ${esc(t.destination)}</p><p>${when(t.departure)} SAST</p><p>${esc(t.driver)} · ${esc(t.make)}</p><p class="muted">${esc(t.notes)}</p><div class="row"><span class="money">${money(t.price)} <small>/ seat</small></span><b>${t.available} seats</b></div>${t.available>0&&me?.id!==t.uid?`<details><summary>Request seats</summary>${form('book',hidden('trip',t.id)+guest()+field('seats','Seats','number',`min="1" max="${t.available}" value="1"`),'Send booking request')}</details>`:''}</article>`}
-async function render(){let page=location.hash.slice(1)||'home';navigation();app.innerHTML='<p>Loading…</p>';try{
-if(page==='home'){let trips=await api('trips');cache.trips=trips;app.innerHTML=`<section class="hero"><span class="eyebrow">South Africa · Intercity mobility</span><h1>Going somewhere?<br>Find your seat.</h1><p>Share a journey, request a lift or book a long-distance taxi or shuttle. No commuter account required.</p><a class="btn" href="#request">Request a lift</a><a class="btn secondary" href="#offer">Offer your seats</a></section><section class="card"><h2>Find available transport</h2><div class="grid">${field('searchFrom','From')}${field('searchTo','To')}${field('searchDate','Travel date','date')} ${opt('searchType','Transport type',['All','Private motorist','Long-distance taxi','Seven-seater','Shuttle'])}</div><button id="filter">Search rides</button></section><h2>Upcoming departures</h2><div class="grid" id="trips">${trips.map(tripCard).join('')||'<p>No rides advertised yet. Request a lift or offer your first journey.</p>'}</div>`}
-else if(page==='register'||page==='login'){let register=page==='register';app.innerHTML=`<section class="card compact"><h1>${register?'Create your account':'Welcome back'}</h1><p>One account for commuting and offering rides.</p>${form(page,(register?field('name','Full name')+field('phone','Mobile number','tel'):'')+field('email','Email','email')+field('password','Password','password',register?'minlength="10"':''),register?'Create account':'Sign in')}<a href="#home">Continue without an account</a></section>`}
-else if(page==='request'){app.innerHTML=`<section class="card"><h1>Request a lift</h1><p>Tell drivers where you need to go. Your contact details are not displayed on the public board.</p>${form('request',routeFields()+guest()+field('budget','Maximum price per seat (R)','number','min="0" step="0.01" value="0"'),'Publish request')}</section>`}
-else if(page==='guest'){app.innerHTML=`<section class="card compact"><h1>Track a guest booking or request</h1><p>Enter the private access code supplied when you booked.</p>${form('guest',field('secret','Private access code'),'View status')}<div id="guestResult"></div></section>`}
-else if(page==='offer'){if(!me){app.innerHTML='<section class="card"><h1>Offer a ride</h1><p>Register and complete verification to advertise your journey.</p><a class="btn" href="#register">Create account</a><a class="btn secondary" href="#login">Sign in</a></section>';return}let d=await api('dashboard'),approved=d.vehicles.filter(v=>v.status==='approved');let requests=await api('requests');app.innerHTML=`<h1>Offer a ride</h1><div class="notice">Only manually approved vehicles with current verification may publish trips.</div><section class="card"><h2>Publish a journey</h2>${approved.length?form('trip',`<label>Vehicle<select name="vehicle">${approved.map(v=>`<option value="${v.id}">${esc(v.make)} · ${esc(v.plate)}</option>`).join('')}</select></label>`+routeFields()+field('price','Price per seat (R, zero for free lift)','number','min="0" step="0.01" value="0"')+'<label>Pickup details / journey notes<textarea name="notes"></textarea></label>','Publish journey'):'<p>No approved vehicles yet.</p><a class="btn" href="#dashboard">Register vehicle</a>'}</section><h2>Public ride requests</h2><div class="grid">${requests.map(r=>`<article class="card"><div class="route">${esc(r.origin)} → ${esc(r.destination)}</div><p>${when(r.departure)} · ${r.seats} seats</p><b>Budget ${money(r.budget)} per seat</b></article>`).join('')||'<p>No requests yet.</p>'}</div>`}
-else if(page==='dashboard'){if(!me){location.hash='login';return}let d=await api('dashboard');let income=d.incoming.filter(b=>b.payment==='recorded'&&b.status!=='cancelled').reduce((s,b)=>s+b.total,0),spend=d.bookings.filter(b=>b.payment==='recorded'&&b.status!=='cancelled').reduce((s,b)=>s+b.total,0),cost=d.expenses.reduce((s,e)=>s+e.amount,0);app.innerHTML=`<h1>Hello, ${esc(me.name)}</h1><p class="muted">Your commuter and driver records · all time · manually recorded payments</p><div class="grid">${[['Commuter spending',money(spend)],['Driver receipts',money(income)],['Operating expenses',money(cost)],['Net recorded earnings',money(income-cost)],['Completed rides as passenger',d.bookings.filter(b=>b.status==='completed').length],['Completed driving trips',d.trips.filter(t=>t.status==='completed').length]].map(([l,v])=>`<section class="card"><small>${l}</small><div class="stat">${v}</div></section>`).join('')}</div><div class="row"><h2>My vehicles & verification</h2><a class="btn" href="#offer">Offer a ride</a></div><div class="grid"><section class="card"><h3>Register a vehicle</h3>${form('vehicle',field('make','Vehicle make and model')+field('plate','Registration number')+field('seats','Legal passenger capacity','number','min="1" max="22"')+opt('kind','Provider type',['Private motorist','Long-distance taxi','Seven-seater','Shuttle'])+'<label>Verification notes (do not include ID numbers or sensitive documents)<textarea name="notes" required placeholder="Arrange offline identity, ownership, licence and insurance review"></textarea></label>','Submit for manual review')}</section><section class="card"><h3>TrustPass status</h3>${d.vehicles.map(v=>`<div class="record"><b>${esc(v.make)} · ${esc(v.plate)}</b><p><span class="pill">${esc(v.status)}</span> ${v.expiry?'Review expiry '+esc(v.expiry):''}</p></div>`).join('')||'<p>No vehicles registered.</p>'}<small>Approval is a manual review record, not an official identity or roadworthiness guarantee.</small></section></div><h2>My passenger bookings</h2><section class="card">${d.bookings.map(b=>`<div class="record"><div class="row"><b>${esc(b.origin)} → ${esc(b.destination)}</b><b>${money(b.total)}</b></div>${when(b.departure)} · ${b.seats} seats · ${esc(b.status)} · ${esc(b.payment)} ${['pending','accepted'].includes(b.status)?act('booking-action',b.id,'cancelled','Cancel'):''}</div>`).join('')||'<p>No bookings yet.</p>'}</section><h2>My lift requests</h2><section class="card">${d.requests.map(r=>`<div class="record">${esc(r.origin)} → ${esc(r.destination)} · ${when(r.departure)} · ${esc(r.status)}</div>`).join('')||'<p>No requests yet.</p>'}</section><h2>My driving trips</h2><section class="card">${d.trips.map(t=>`<div class="record"><b>${esc(t.origin)} → ${esc(t.destination)}</b><p>${when(t.departure)} · ${esc(t.status)} · ${money(t.price)}/seat</p>${t.status==='open'?act('complete-trip',t.id,'','Complete trip'):''}<details><summary>Record expense</summary>${form('expense',hidden('trip',t.id)+opt('category','Category',['Fuel','Tolls','Maintenance','Insurance','Other'])+field('amount','Amount (R)','number','min="0.01" step="0.01"'),'Save expense')}</details></div>`).join('')||'<p>No driving trips yet.</p>'}</section><h2>Incoming bookings</h2><section class="card">${d.incoming.map(b=>`<div class="record"><div class="row"><b>${esc(b.name)} · ${b.seats} seats</b><b>${money(b.total)}</b></div><p>${esc(b.origin)} → ${esc(b.destination)} · ${esc(b.status)} · ${esc(b.payment)}</p>${b.status==='pending'?act('booking-action',b.id,'accepted','Accept')+act('booking-action',b.id,'rejected','Decline'):''}${b.status==='accepted'?act('booking-action',b.id,'boarded','Mark boarded')+act('booking-action',b.id,'cancelled','Cancel'):''}${b.status==='boarded'?act('booking-action',b.id,'completed','Complete booking'):''}${['accepted','boarded','completed'].includes(b.status)?`<details><summary>Record external payment</summary>${form('payment',hidden('id',b.id)+opt('method','Method',['Cash','PayShap','EFT','Card (external)','Free']),'Record payment')}</details>`:''}</div>`).join('')||'<p>No incoming bookings.</p>'}</section><h2>Expense ledger</h2><section class="card">${d.expenses.map(e=>`<div class="record">Trip #${e.trip} · ${esc(e.category)} · ${money(e.amount)} · ${when(e.created.slice(0,10))}</div>`).join('')||'<p>No expenses recorded.</p>'}</section>`}
-else if(page==='admin'){let list=await api('admin');app.innerHTML=`<h1>Trust & safety operations</h1><div class="notice">Approve only after independently reviewing identity, licence, vehicle ownership, insurance and applicable permits. No automated identity check is connected.</div>${list.map(v=>`<section class="card"><h3>${esc(v.make)} · ${esc(v.plate)}</h3><p>${esc(v.name)} · ${esc(v.email)} · ${esc(v.kind)} · ${esc(v.status)}</p><p>${esc(v.notes)}</p>${form('verify',hidden('vehicle',v.id)+opt('status','Decision',['approved','rejected','suspended'])+field('expiry','Review validity until','date'),'Save decision')}</section>`).join('')||'<p>No applications.</p>'}`}
-else app.innerHTML='<h1>Page not found</h1><a href="#home">Return home</a>';
-}catch(e){app.innerHTML=`<div class="notice">${esc(e.message)}</div><a href="#home">Return home</a>`}}
-app.addEventListener('submit',async e=>{let f=e.target;if(!f.dataset.endpoint)return;e.preventDefault();let ep=f.dataset.endpoint,d=Object.fromEntries(new FormData(f));for(let k of ['seats','trip','vehicle','id'])if(k in d)d[k]=Number(d[k]);for(let k of ['price','budget','amount'])if(k in d)d[k]=Math.round(Number(d[k])*100);let btn=f.querySelector('button');btn.disabled=true;try{let r=await api(ep,d);if(ep==='register'||ep==='login'){me=await api('me');location.hash='dashboard';return}if(ep==='book'||ep==='request'){f.outerHTML=`<div class="notice"><b>Request submitted · #${r.reference}</b><p>Save your private access code to track the request:</p><code>${esc(r.secret)}</code><p><a href="#guest">Track status</a></p></div>`;return}if(ep==='guest'){document.querySelector('#guestResult').innerHTML=`<div class="record"><b>${esc(r.origin)} → ${esc(r.destination)}</b><p>${when(r.departure)} · ${esc(r.status)} · ${r.seats} seats</p>${r.total!==undefined?money(r.total)+' · '+esc(r.payment):''}</div>`;return}notify('Saved successfully');await render()}catch(err){notify(err.message)}finally{btn.disabled=false}});
-document.addEventListener('click',async e=>{let b=e.target.closest('button');if(!b)return;if(b.id==='filter'){let val=n=>document.querySelector(`[name=${n}]`).value.toLowerCase();let trips=cache.trips.filter(t=>t.origin.toLowerCase().includes(val('searchFrom'))&&t.destination.toLowerCase().includes(val('searchTo'))&&t.departure.startsWith(val('searchDate'))&&(val('searchType')==='all'||t.kind.toLowerCase()===val('searchType')));document.querySelector('#trips').innerHTML=trips.map(tripCard).join('')||'<p>No matching rides. <a href="#request">Request a lift</a>.</p>';return}if(!b.dataset.action)return;b.disabled=true;try{await api(b.dataset.action,{id:Number(b.dataset.id),action:b.dataset.value});if(b.dataset.action==='logout'){me=null;location.hash='home'}await render();notify('Updated')}catch(err){notify(err.message)}finally{b.disabled=false}});
-window.addEventListener('hashchange',render);(async()=>{try{me=await api('me')}catch{}await render();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{})})();
+const app = document.querySelector('#app');
+const nav = document.querySelector('#nav');
+const menuBtn = document.querySelector('#menu');
+const PAGES = ['home', 'request', 'offer', 'guest', 'login', 'register', 'dashboard', 'account', 'inbox', 'admin', 'trip', 'booking', 'how', 'safety', 'help', 'terms', 'privacy', 'contact'];
+const TITLES = {home:'Find a ride', request:'Request a lift', offer:'Offer a ride', guest:'Track a booking', login:'Sign in', register:'Create an account', dashboard:'Dashboard', account:'Account', inbox:'Inbox', admin:'Verification', trip:'Trip', booking:'Booking', how:'How it works', safety:'Safety', help:'Help', terms:'Terms', privacy:'Privacy', contact:'Contact'};
+const INT = ['seats', 'trip', 'vehicle', 'id', 'request', 'booking'];
+const MONEY = ['price', 'budget', 'amount'];
+let me = null, cache = {}, renderGen = 0;
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = v => new Intl.NumberFormat('en-ZA', {style:'currency', currency:'ZAR'}).format((Number(v) || 0) / 100);
+const when = v => esc(String(v ?? '').replace('T', ' '));
+const field = (name, label, type = 'text', extra = '') => `<label>${label}<input name="${name}" type="${type}" ${extra} required></label>`;
+const optionalField = (name, label, type = 'text', extra = '') => `<label>${label}<input name="${name}" type="${type}" ${extra}></label>`;
+const area = (name, label, opts = {}) => `<label>${label}<textarea name="${name}" maxlength="${opts.max || 1000}"${opts.required === false ? '' : ' required'}${opts.placeholder ? ` placeholder="${esc(opts.placeholder)}"` : ''}></textarea></label>`;
+const opt = (name, label, values, current = '') => `<label>${label}<select name="${name}">${values.map(v => `<option${v === current ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select></label>`;
+const form = (endpoint, content, label, danger = false) => `<form data-endpoint="${endpoint}">${content}<button${danger ? ' class="danger"' : ''}>${label}</button></form>`;
+const hidden = (n, v) => `<input type="hidden" name="${n}" value="${esc(v)}">`;
+const act = (endpoint, id, action, label = action, confirm = '') => `<button type="button" class="secondary" data-action="${endpoint}" data-id="${id}" data-value="${esc(action)}"${confirm ? ` data-confirm="${esc(confirm)}"` : ''}>${esc(label)}</button>`;
+const tag = text => `<span class="tag">${esc(text)}</span>`;
+function pill(status) {
+  const label = String(status ?? 'unknown');
+  const key = label.toLowerCase();
+  const kind = ['approved', 'open', 'accepted', 'completed', 'recorded', 'matched', 'active'].includes(key) ? 'ok' : ['rejected', 'suspended', 'cancelled', 'closed', 'disabled'].includes(key) ? 'bad' : 'warn';
+  return `<span class="pill ${kind}">${esc(label)}</span>`;
+}
+function place(name, label, value) {
+  return field(name, label, 'text', `${value ? `value="${esc(value)}"` : ''} list="places" maxlength="200" autocomplete="off"`);
+}
+function routeFields(values = {}) {
+  const dep = values.departure ? `value="${esc(String(values.departure).slice(0, 16))}"` : '';
+  const seats = /^\d+$/.test(String(values.seats || '')) ? String(Number(values.seats)) : '1';
+  return `<div class="grid">${place('origin', 'Leaving from', values.origin)}${place('destination', 'Going to', values.destination)}${field('departure', 'Departure (SAST)', 'datetime-local', dep)}${field('seats', 'Passenger seats', 'number', `min="1" max="22" value="${seats}"`)}</div>`;
+}
+function guestFields() {
+  if (me) return '';
+  return field('name', 'Full name', 'text', 'autocomplete="name" maxlength="200"') + field('phone', 'Mobile number', 'tel', 'autocomplete="tel" maxlength="30" placeholder="082 000 0000"');
+}
+function offerHref(r) {
+  const q = new URLSearchParams({request:String(r.id), origin:r.origin, destination:r.destination, departure:r.departure, seats:String(r.seats)});
+  return '#offer?' + q.toString();
+}
+function safeHash(href) {
+  return /^#[a-z0-9/-]+$/.test(String(href || '')) ? href : '#inbox';
+}
+function toCents(raw) {
+  const s = String(raw).trim().replace(',', '.');
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) throw Error('Enter a valid amount in rands');
+  const [w, f = ''] = s.split('.');
+  return Number(w) * 100 + Number((f + '00').slice(0, 2));
+}
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch('/api/' + path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  } catch {
+    throw Error('Network error. Check your connection and try again.');
+  }
+  let d = null;
+  try { d = await r.json(); } catch { throw Error('Unexpected server response'); }
+  if (!r.ok) throw Error((d && d.error) || 'Request failed');
+  return d;
+}
+function notify(t) {
+  const e = document.querySelector('#toast');
+  e.textContent = t;
+  e.style.display = 'block';
+  clearTimeout(e.timer);
+  e.timer = setTimeout(() => { e.style.display = 'none'; }, 5000);
+}
+function parseRoute() {
+  const raw = (location.hash || '#home').slice(1);
+  const i = raw.indexOf('?');
+  const path = i === -1 ? raw : raw.slice(0, i);
+  const params = Object.fromEntries(new URLSearchParams(i === -1 ? '' : raw.slice(i + 1)));
+  const bits = path.split('/').filter(Boolean);
+  return {page:(bits[0] || 'home').toLowerCase(), id:bits[1] || '', params};
+}
+function go(hash) {
+  if (!hash.startsWith('#')) hash = '#' + hash;
+  if (location.hash === hash) render();
+  else location.hash = hash;
+}
+function bounce() {
+  sessionStorage.setItem('next', location.hash || '#home');
+  go('#login');
+  return null;
+}
+function navigation(page) {
+  const link = (href, label) => `<a href="${href}"${page === href.slice(1) ? ' class="active" aria-current="page"' : ''}>${label}</a>`;
+  const inbox = me && me.unseen ? `Inbox (${me.unseen})` : 'Inbox';
+  nav.innerHTML = `${link('#home', 'Find a ride')}${link('#request', 'Request a lift')}${link('#offer', 'Offer a ride')}${link('#guest', 'Track booking')}${me ? `${link('#dashboard', 'Dashboard')}${link('#inbox', inbox)}${link('#account', 'Account')}${me.role === 'admin' ? link('#admin', 'Verification') : ''}<button type="button" class="secondary" data-action="logout">Sign out</button>` : `${link('#login', 'Sign in')}${link('#register', 'Register')}`}`;
+}
+function notFound() {
+  return `<section class="card compact"><h1>This page is not available</h1><p>That link does not match a RideLink page.</p><a class="btn" href="#home">Find a ride</a><a class="btn secondary" href="#help">Help</a></section>`;
+}
+function tripCard(t) {
+  const book = t.available > 0 && me?.id !== t.uid ? `<details><summary>Request seats</summary><p class="muted">Your name and phone are shared with the driver after you request a seat. They are not shown on the public board.</p>${form('book', hidden('trip', t.id) + guestFields() + field('seats', 'Seats', 'number', `min="1" max="${t.available}" value="1"`), 'Send booking request')}</details>` : '';
+  return `<article class="card"><div class="row">${tag(t.kind)}${pill(t.status || 'open')}</div><p class="route">${esc(t.origin)} → ${esc(t.destination)}</p><p>${when(t.departure)} SAST</p><p>${esc(t.driver)} · ${esc(t.make)}</p>${t.notes ? `<p class="muted">${esc(t.notes)}</p>` : ''}<div class="row"><span class="money">${money(t.price)} <small>/ seat</small></span><b>${t.available} seats left</b></div><a class="btn secondary" href="#trip/${t.id}">View trip</a>${book}</article>`;
+}
+function paymentForm(b) {
+  if (!['accepted', 'boarded', 'completed'].includes(b.status)) return '';
+  const methods = b.total === 0 ? ['Free'] : ['Cash', 'PayShap', 'EFT', 'Card (external)'];
+  return `<details><summary>${b.payment === 'recorded' ? 'Update recorded payment' : 'Record external payment'}</summary><p class="muted">RideLink does not collect this money. Record only what was exchanged outside the app.</p>${form('payment', hidden('id', b.id) + opt('method', 'Method', methods, methods.includes(b.method) ? b.method : ''), 'Save payment')}</details>`;
+}
+function bookingActions(b, role) {
+  let html = '';
+  if (role === 'passenger' && ['pending', 'accepted'].includes(b.status)) html += act('booking-action', b.id, 'cancelled', 'Cancel booking', 'Cancel this booking?');
+  if (role === 'driver' && b.status === 'pending') html += act('booking-action', b.id, 'accepted', 'Accept') + act('booking-action', b.id, 'rejected', 'Decline', 'Decline this request?');
+  if (role === 'driver' && b.status === 'accepted') html += act('booking-action', b.id, 'boarded', 'Mark boarded') + act('booking-action', b.id, 'cancelled', 'Cancel', 'Cancel this booking?');
+  if (role === 'driver' && b.status === 'boarded') html += act('booking-action', b.id, 'completed', 'Complete booking');
+  if (role === 'driver') html += paymentForm(b);
+  return html;
+}
+function messageThread(messages, endpoint, hiddenHtml, label) {
+  const list = (messages || []).map(m => `<div class="bubble${m.mine ? ' mine' : ''}"><strong>${esc(m.name)}</strong>${esc(m.body)}<small>${when(m.created)}</small></div>`).join('') || '<p class="muted">No messages yet.</p>';
+  return `<h3>Messages</h3>${list}${form(endpoint, hiddenHtml + area('body', label, {placeholder:'Pickup point, delays, or luggage'}), 'Send message')}`;
+}
+function matchTrip(t, p) {
+  const from = (p.from || '').trim().toLowerCase();
+  const to = (p.to || '').trim().toLowerCase();
+  const date = (p.date || '').trim();
+  const type = (p.type || '').trim();
+  if (from && !t.origin.toLowerCase().includes(from)) return false;
+  if (to && !t.destination.toLowerCase().includes(to)) return false;
+  if (date && !String(t.departure).startsWith(date)) return false;
+  if (type && type !== 'All' && t.kind !== type) return false;
+  return true;
+}
+function siteLinks() {
+  return `<ul class="links"><li><a href="#home">Find a ride</a></li><li><a href="#request">Request a lift</a></li><li><a href="#offer">Offer a ride</a></li><li><a href="#guest">Track a booking</a></li><li><a href="#login">Sign in</a></li><li><a href="#register">Register</a></li><li><a href="#dashboard">Dashboard</a></li><li><a href="#account">Account</a></li><li><a href="#inbox">Inbox</a></li><li><a href="#admin">Verification admin</a></li><li><a href="#how">How it works</a></li><li><a href="#safety">Safety</a></li><li><a href="#help">Help</a></li><li><a href="#contact">Contact</a></li><li><a href="#terms">Terms</a></li><li><a href="#privacy">Privacy</a></li></ul>`;
+}
+const INFO = {
+  how: {title:'How RideLink works', html:`<p>RideLink lists seats between towns. It does not sell tickets or move money.</p><h2>Passengers</h2><ol class="links"><li><a href="#home">Search open trips</a> or <a href="#request">publish a lift request</a>. An account is optional.</li><li>Request the seats you need. Save the private access code if you are not signed in, then <a href="#guest">track the booking</a>.</li><li>The driver accepts, meets you, and records any payment you make directly to them.</li><li>After boarding, the driver completes the booking. Cancel while it is still pending or accepted.</li></ol><h2>Drivers</h2><ol class="links"><li><a href="#register">Create an account</a> and register a vehicle from the dashboard.</li><li>An administrator approves it only after their own offline checks. Until then, trips cannot be published.</li><li><a href="#offer">Offer a ride</a> or answer a public request with a matching trip.</li><li>Accept passengers, mark boarding, record the external payment, and complete the trip. Add fuel and tolls to see recorded earnings.</li></ol>`},
+  safety: {title:'Safety', html:`<p>Approval in RideLink means a person reviewed what the driver submitted. It is not a government identity, licence, or roadworthiness check.</p><ul class="links"><li>Meet in a public place and tell someone your route and departure.</li><li>Compare the vehicle registration with the listing before you get in.</li><li>Share your phone only through a booking. It is not on the public board.</li><li>Keep guest access codes private. Anyone with the code can view or cancel that booking.</li><li>Do not pay anyone who claims to be RideLink. The app never takes card or bank payments.</li><li>Use <a href="#contact">Contact</a> for a safety concern. If you are in danger, contact local emergency services first.</li></ul><p><a href="#terms">Terms</a> · <a href="#privacy">Privacy</a></p>`},
+  help: {title:'Help', html:`<div class="faq"><details open><summary>I booked without an account. How do I track it?</summary><p>Open <a href="#guest">Track booking</a> and paste the private access code from the confirmation. From there you can read the status, message the driver, or cancel while the booking is pending or accepted.</p></details><details><summary>Why can I not publish a trip?</summary><p>The vehicle must be approved and the approval date must cover the departure. Register it on the <a href="#dashboard">dashboard</a>, then ask the administrator to record the offline review.</p></details><details><summary>How do prices work?</summary><p>Prices are rand per seat. Zero means a free lift. RideLink stores cents and does not transfer the money.</p></details><details><summary>How do I answer a lift request?</summary><p>On <a href="#offer">Offer a ride</a>, choose Offer this trip. The towns stay tied to that request. Publishing the trip marks the request as matched.</p></details><details><summary>How do I cancel?</summary><p>Passengers cancel pending or accepted bookings from the dashboard, the booking page, or the guest tracker. Drivers can cancel an open trip before anyone is marked boarded. Withdrawing a lift request is on the dashboard.</p></details><details><summary>I forgot my password.</summary><p>Signed-in people can change it under <a href="#account">Account</a>. There is no email reset on this server. Use <a href="#contact">Contact</a> if you are locked out.</p></details></div><h2>Every page</h2>${siteLinks()}<p>Search results and the dashboard link to the trip and the booking those buttons open. A removed trip or booking shows a not-available message instead of a blank page.</p>`},
+  terms: {title:'Terms', html:`<p>These terms apply to this RideLink server. Last updated 26 November 2026.</p><h2>What RideLink is</h2><p>RideLink is a listing and coordination tool. It is not a bus operator, taxi association, insurer, bank, or identity authority. Drivers and passengers make their own arrangements.</p><h2>Accounts</h2><p>Keep your password private. You are responsible for bookings made with your account or with a guest access code you hold. An administrator may suspend an account that is misused.</p><h2>Listings</h2><p>Do not publish a seat you cannot honour. Vehicle approval is a manual record entered by the operator. It does not certify a licence, permit, or insurance policy.</p><h2>Money</h2><p>Fares are paid outside RideLink. Payment records are notes the driver enters. They are not receipts from a payment provider and they are not a payout.</p><h2>Cancellations</h2><p>Pending and accepted bookings can be cancelled in the app. Completing a trip marks boarded passengers completed and cancels bookings that were still pending or only accepted.</p><h2>Acceptable use</h2><p>Do not post another person's identity number, card number, or password. Do not use the contact form to harass anyone.</p><p>Questions go through <a href="#contact">Contact</a>.</p>`},
+  privacy: {title:'Privacy', html:`<p>This server stores only what the RideLink operator needs to run listings, bookings, and support. Last updated 26 November 2026.</p><h2>What is stored</h2><ul class="links"><li>Account name, email, phone, and a hashed password.</li><li>Vehicle details and the notes you type for review. Do not put identity numbers in those notes.</li><li>Trips, lift requests, bookings, messages, expenses, and support messages.</li><li>A session cookie named sid. It is HttpOnly, lasts seven days, and is not used for advertising.</li></ul><h2>Who can see it</h2><p>Trip search shows the driver first name, towns, time, vehicle, and notes the driver chose to publish. Phone numbers are shared between the passenger and the driver on a booking, not on the public board. Guest access codes are shown once and are not stored in the browser by RideLink.</p><h2>Your choices</h2><p>Signed-in people can update their name and phone, change their password, or <a href="#account">delete the account</a>. Deletion removes sign-in and the phone number. Bookings already shared with someone else stay, with the name shown as Deleted user, so their record still makes sense.</p><p>Privacy requests can also be sent through <a href="#contact">Contact</a>. The operator of this server is the responsible party for the database on this machine.</p>`}
+};
+
+function showGuest(r) {
+  const box = document.querySelector('#guestResult');
+  if (!box) return;
+  const booking = Object.prototype.hasOwnProperty.call(r, 'total');
+  const cancellable = !!r.cancellable;
+  box.innerHTML = `<div class="record"><b>${esc(r.origin)} → ${esc(r.destination)}</b><p>${when(r.departure)} · ${pill(r.status)} · ${esc(r.seats)} seats</p>${booking ? `<p>${money(r.total)} · ${esc(r.payment)}</p>` : `<p>Budget ${money(r.budget)} per seat</p>`}${r.driver ? `<p>Driver: ${esc(r.driver)}${r.driver_phone ? ' · ' + esc(r.driver_phone) : ''}</p>` : ''}${r.driver && !r.driver_phone && booking ? '<p class="muted">The driver phone number appears here after the booking is accepted.</p>' : ''}</div>${cancellable ? '<button type="button" class="secondary" data-action="guest-action" data-value="cancelled" data-confirm="Cancel this request?">Cancel</button>' : ''}${booking ? messageThread(r.messages, 'guest-message', '', 'Message to the driver') : ''}`;
+}
+
+async function viewHome(params) {
+  const trips = await api('trips');
+  cache.trips = trips;
+  const shown = trips.filter(t => matchTrip(t, params));
+  const empty = !trips.length ? '<p>No rides advertised yet. <a href="#request">Request a lift</a> or <a href="#offer">offer a journey</a>.</p>' : '<p>No matching rides. <a href="#request">Request a lift</a> or clear the search.</p>';
+  return `<section class="hero"><span class="eyebrow">South Africa · Intercity mobility</span><h1>Going somewhere?<br>Find your seat.</h1><p>Share a journey, request a lift, or book a long-distance taxi or shuttle. No account is required to search or book.</p><a class="btn" href="#request">Request a lift</a><a class="btn secondary" href="#offer">Offer your seats</a></section><section class="card"><h2>Find available transport</h2><form data-search="rides"><div class="grid">${optionalField('from', 'From', 'text', `list="places" value="${esc(params.from || '')}"`)}${optionalField('to', 'To', 'text', `list="places" value="${esc(params.to || '')}"`)}${optionalField('date', 'Travel date', 'date', `value="${esc(params.date || '')}"`)}${opt('type', 'Transport type', ['All', 'Private motorist', 'Long-distance taxi', 'Seven-seater', 'Shuttle'], params.type || 'All')}</div><button>Search rides</button></form></section><h2>Upcoming departures</h2><div class="grid" id="trips">${shown.map(tripCard).join('') || empty}</div>`;
+}
+function viewAuth(page) {
+  const register = page === 'register';
+  return `<section class="card compact"><h1>${register ? 'Create your account' : 'Welcome back'}</h1><p>One account covers commuting and offering rides. You can also <a href="#home">continue without an account</a>.</p>${form(page, (register ? field('name', 'Full name', 'text', 'autocomplete="name" maxlength="200"') + field('phone', 'Mobile number', 'tel', 'autocomplete="tel" maxlength="30"') : '') + field('email', 'Email', 'email', 'autocomplete="email" maxlength="200"') + field('password', 'Password', 'password', `${register ? 'minlength="10" autocomplete="new-password"' : 'autocomplete="current-password"'} maxlength="128"`), register ? 'Create account' : 'Sign in')}${register ? '<p>By creating an account you agree to the <a href="#terms">Terms</a> and <a href="#privacy">Privacy policy</a>.</p>' : ''}</section>`;
+}
+function viewRequest() {
+  return `<section class="card"><h1>Request a lift</h1><p>Tell drivers where you need to go. Your name and phone stay off the public board.</p>${form('request', routeFields() + guestFields() + field('budget', 'Maximum price per seat (R)', 'number', 'min="0" step="0.01" value="0" inputmode="decimal"'), 'Publish request')}</section>`;
+}
+function viewGuest() {
+  return `<section class="card compact"><h1>Track a guest booking or request</h1><p>Enter the private access code from your confirmation. Signed-in bookings are also on the <a href="#dashboard">dashboard</a>.</p>${form('guest', field('secret', 'Private access code', 'text', 'autocomplete="off" maxlength="200"'), 'View status')}<div id="guestResult"></div></section>`;
+}
+async function viewOffer(params) {
+  const requests = await api('requests');
+  const linked = params.request && /^\d+$/.test(params.request) ? `<div class="notice">This journey answers public request #${esc(params.request)}. Keep the same departure and arrival towns.</div>` : '';
+  let publish;
+  if (!me) publish = `<section class="card"><h2>Publish a journey</h2><p>Create an account and get a vehicle approved before a trip can go live.</p><a class="btn" href="#register" data-next="1">Create account</a><a class="btn secondary" href="#login" data-next="1">Sign in</a></section>`;
+  else {
+    const d = await api('dashboard');
+    const approved = d.vehicles.filter(v => v.status === 'approved');
+    publish = `<section class="card"><h2>Publish a journey</h2>${linked}${approved.length ? form('trip', `<label>Vehicle<select name="vehicle">${approved.map(v => `<option value="${v.id}">${esc(v.make)} · ${esc(v.plate)}</option>`).join('')}</select></label>` + (params.request && /^\d+$/.test(params.request) ? hidden('request', params.request) : '') + routeFields(params) + field('price', 'Price per seat (R, zero for a free lift)', 'number', 'min="0" step="0.01" value="0" inputmode="decimal"') + area('notes', 'Pickup details / journey notes', {required:false, placeholder:'Pickup point, luggage, stops'}), 'Publish journey') : '<p>No approved vehicle covers new trips yet.</p><a class="btn" href="#dashboard">Register a vehicle</a>'}</section>`;
+  }
+  const cards = requests.map(r => `<article class="card"><div class="route">${esc(r.origin)} → ${esc(r.destination)}</div><p>${when(r.departure)} · ${esc(r.seats)} seats</p><b>Budget ${money(r.budget)} per seat</b><p><a class="btn" href="${offerHref(r)}">Offer this trip</a></p></article>`).join('') || '<p>No open requests.</p>';
+  return `<h1>Offer a ride</h1><div class="notice">Only an approved vehicle with a review date that covers the departure can be published. Approval is a manual record, not an official identity check.</div>${publish}<h2>Public ride requests</h2><div class="grid">${cards}</div>`;
+}
+async function viewTrip(id) {
+  if (!/^\d+$/.test(id)) return notFound();
+  let t;
+  try { t = await api('trip?id=' + id); } catch (e) { return `<section class="card compact"><h1>Trip not available</h1><p>${esc(e.message)}</p><a class="btn" href="#home">Find a ride</a></section>`; }
+  const mine = me?.id === t.uid;
+  const book = t.bookable ? `<h2>Request seats</h2><p class="muted">Your name and phone are shared with the driver, not on the public board.</p>${form('book', hidden('trip', t.id) + guestFields() + field('seats', 'Seats', 'number', `min="1" max="${t.available}" value="1"`), 'Send booking request')}` : mine ? '<p>This is your trip. Manage passengers from the <a href="#dashboard">dashboard</a>.</p>' : '<p>This trip is not open for new seats.</p>';
+  return `<p><a href="#home">Back to search</a></p><article class="card"><div class="row">${tag(t.kind)}${pill(t.status)}</div><h1 class="route">${esc(t.origin)} → ${esc(t.destination)}</h1><p>${when(t.departure)} SAST</p><p>${esc(t.driver)} · ${esc(t.make)}</p><p class="muted">The driver and vehicle need a current manual approval before a trip is listed. That is not a government identity or roadworthiness guarantee.</p>${t.notes ? `<p>${esc(t.notes)}</p>` : ''}<div class="row"><span class="money">${money(t.price)} <small>/ seat</small></span><b>${t.available} of ${esc(t.seats)} seats left</b></div>${book}</article>`;
+}
+async function viewDashboard() {
+  const d = await api('dashboard');
+  const income = d.incoming.filter(b => b.payment === 'recorded' && b.status !== 'cancelled').reduce((s, b) => s + b.total, 0);
+  const spend = d.bookings.filter(b => b.payment === 'recorded' && b.status !== 'cancelled').reduce((s, b) => s + b.total, 0);
+  const cost = d.expenses.reduce((s, e) => s + e.amount, 0);
+  const stats = [['Commuter spending', money(spend)], ['Driver receipts', money(income)], ['Operating expenses', money(cost)], ['Net recorded earnings', money(income - cost)], ['Completed rides as passenger', d.bookings.filter(b => b.status === 'completed').length], ['Completed driving trips', d.trips.filter(t => t.status === 'completed').length]];
+  return `<h1>Hello, ${esc(me.name)}</h1><p class="muted">Commuter and driver records · all time · manually recorded payments, not a bank statement. <a href="#account">Account settings</a></p><div class="grid">${stats.map(([l, v]) => `<section class="card"><small>${l}</small><div class="stat">${v}</div></section>`).join('')}</div><div class="row"><h2 id="vehicles">My vehicles and verification</h2><a class="btn" href="#offer">Offer a ride</a></div><div class="grid"><section class="card"><h3>Register a vehicle</h3>${form('vehicle', field('make', 'Vehicle make and model', 'text', 'maxlength="200"') + field('plate', 'Registration number', 'text', 'maxlength="20"') + field('seats', 'Legal passenger capacity', 'number', 'min="1" max="22"') + opt('kind', 'Provider type', ['Private motorist', 'Long-distance taxi', 'Seven-seater', 'Shuttle']) + area('notes', 'Verification notes', {placeholder:'Say how the offline review was arranged. Do not include ID numbers.'}), 'Submit for manual review')}</section><section class="card"><h3>Review status</h3>${d.vehicles.map(v => `<div class="record"><b>${esc(v.make)} · ${esc(v.plate)}</b><p>${pill(v.status)} ${v.expiry ? 'Review expiry ' + esc(v.expiry) : 'Awaiting a decision'}</p></div>`).join('') || '<p>No vehicles registered.</p>'}<small>Approval is a manual review record, not an official identity or roadworthiness guarantee.</small></section></div><h2>My passenger bookings</h2><section class="card">${d.bookings.map(b => `<div class="record"><div class="row"><b>${esc(b.origin)} → ${esc(b.destination)}</b><b>${money(b.total)}</b></div><p>${when(b.departure)} · ${esc(b.seats)} seats · ${pill(b.status)} · ${esc(b.payment)}</p><a href="#booking/${b.id}">Open booking</a> ${bookingActions(b, 'passenger')}</div>`).join('') || '<p>No bookings yet. <a href="#home">Find a ride</a>.</p>'}</section><h2>My lift requests</h2><section class="card">${d.requests.map(r => `<div class="record">${esc(r.origin)} → ${esc(r.destination)} · ${when(r.departure)} · ${pill(r.status)} ${r.trip ? `<a href="#trip/${r.trip}">View offered trip</a>` : ''} ${['open', 'matched'].includes(r.status) ? act('request-action', r.id, 'cancelled', 'Withdraw', 'Withdraw this request?') : ''}</div>`).join('') || '<p>No requests yet. <a href="#request">Request a lift</a>.</p>'}</section><h2>My driving trips</h2><section class="card">${d.trips.map(t => `<div class="record"><b><a href="#trip/${t.id}">${esc(t.origin)} → ${esc(t.destination)}</a></b><p>${when(t.departure)} · ${pill(t.status)} · ${money(t.price)} / seat</p>${t.status === 'open' ? act('complete-trip', t.id, 'completed', 'Complete trip', 'Complete this trip? Boarded passengers are marked completed. Pending and accepted bookings are cancelled.') + act('cancel-trip', t.id, 'cancelled', 'Cancel trip', 'Cancel this trip and its open bookings?') : ''}<details><summary>Record expense</summary>${form('expense', hidden('trip', t.id) + opt('category', 'Category', ['Fuel', 'Tolls', 'Maintenance', 'Insurance', 'Other']) + field('amount', 'Amount (R)', 'number', 'min="0.01" step="0.01" inputmode="decimal"'), 'Save expense')}</details></div>`).join('') || '<p>No driving trips yet. <a href="#offer">Offer a ride</a>.</p>'}</section><h2>Incoming bookings</h2><section class="card">${d.incoming.map(b => `<div class="record"><div class="row"><b>${esc(b.name)} · ${esc(b.seats)} seats</b><b>${money(b.total)}</b></div><p>${esc(b.origin)} → ${esc(b.destination)} · ${pill(b.status)} · ${esc(b.payment)}${b.phone ? ' · ' + esc(b.phone) : ''}</p><a href="#booking/${b.id}">Open booking</a> ${bookingActions(b, 'driver')}</div>`).join('') || '<p>No incoming bookings.</p>'}</section><h2>Expense ledger</h2><section class="card">${d.expenses.map(e => `<div class="record"><a href="#trip/${e.trip}">Trip #${esc(e.trip)}</a> · ${esc(e.category)} · ${money(e.amount)} · ${when(String(e.created).slice(0, 10))}</div>`).join('') || '<p>No expenses recorded.</p>'}</section>`;
+}
+async function viewBooking(id) {
+  if (!/^\d+$/.test(id)) return notFound();
+  let b;
+  try { b = await api('booking?id=' + id); } catch (e) { return `<section class="card compact"><h1>Booking not available</h1><p>${esc(e.message)}</p><a class="btn" href="#dashboard">Dashboard</a></section>`; }
+  return `<p><a href="#dashboard">Back to dashboard</a> · <a href="#trip/${b.trip}">View trip</a></p><section class="card"><h1>${esc(b.origin)} → ${esc(b.destination)}</h1><p>${when(b.departure)} · ${esc(b.seats)} seats · ${money(b.total)}</p><p>${pill(b.status)} · ${esc(b.payment)}${b.method ? ' · ' + esc(b.method) : ''}</p>${b.role === 'driver' ? `<p>${esc(b.name)}${b.phone ? ' · ' + esc(b.phone) : ''}</p>` : ''}${bookingActions(b, b.role)}${messageThread(b.messages, 'message', hidden('booking', b.id), 'Message')}</section>`;
+}
+function viewAccount() {
+  return `<h1>Account</h1><section class="card"><h2>Profile</h2><p class="muted">${esc(me.email)}. Email stays fixed because this server cannot send a confirmation message.</p>${form('account', field('name', 'Full name', 'text', `autocomplete="name" maxlength="200" value="${esc(me.name)}"`) + field('phone', 'Mobile number', 'tel', `autocomplete="tel" maxlength="30" value="${esc(me.phone)}"`), 'Save profile')}</section><section class="card"><h2>Password</h2>${form('password', field('current', 'Current password', 'password', 'autocomplete="current-password" maxlength="128"') + field('password', 'New password', 'password', 'minlength="10" autocomplete="new-password" maxlength="128"'), 'Change password')}<p class="muted">Other sessions are signed out. This browser stays signed in.</p></section><section class="card"><h2>Delete account</h2><p>This removes sign-in and your phone number. Bookings already shared with a driver or passenger remain, with your name shown as Deleted user.</p>${form('account/delete', field('confirm', 'Type DELETE to confirm', 'text', 'autocomplete="off"') + field('password', 'Password', 'password', 'autocomplete="current-password" maxlength="128"'), 'Delete account', true)}</section>`;
+}
+async function viewInbox() {
+  const items = await api('notifications');
+  await api('notifications/read', {});
+  me = await api('me');
+  navigation('inbox');
+  if (!items.length) return `<h1>Inbox</h1><section class="card"><p>No notifications yet. Booking updates and messages will show up here.</p><a class="btn" href="#dashboard">Dashboard</a></section>`;
+  return `<h1>Inbox</h1><section class="card">${items.map(n => `<div class="record"><a href="${esc(safeHash(n.href))}">${esc(n.body)}</a><br><small>${when(n.created)}</small></div>`).join('')}</section>`;
+}
+async function viewAdmin() {
+  if (me.role !== 'admin') return `<section class="card compact"><h1>Administrators only</h1><p>This account cannot open verification.</p><a class="btn" href="#dashboard">Dashboard</a></section>`;
+  const data = await api('admin');
+  const counts = data.counts || {};
+  return `<h1>Trust and safety</h1><div class="notice">Approve a vehicle only after you have reviewed identity, licence, ownership, insurance, and any permit yourself. Nothing here checks those documents automatically.</div><div class="grid">${[['Active accounts', counts.users || 0], ['Open trips', counts.trips || 0], ['Open requests', counts.requests || 0], ['Live bookings', counts.bookings || 0]].map(([l, v]) => `<section class="card"><small>${l}</small><div class="stat">${esc(v)}</div></section>`).join('')}</div><h2>Vehicle applications</h2>${(data.vehicles || []).map(v => `<section class="card"><h3>${esc(v.make)} · ${esc(v.plate)}</h3><p>${esc(v.name)} · ${esc(v.email)} · ${esc(v.kind)} · ${pill(v.status)}</p><p>${esc(v.notes)}</p>${form('verify', hidden('vehicle', v.id) + opt('status', 'Decision', ['approved', 'rejected', 'suspended'], v.status && ['approved', 'rejected', 'suspended'].includes(v.status) ? v.status : 'approved') + field('expiry', 'Review valid until', 'date', v.expiry ? `value="${esc(v.expiry)}"` : ''), 'Save decision')}</section>`).join('') || '<p>No applications.</p>'}<h2>People</h2><section class="card">${(data.users || []).map(u => `<div class="record"><b>${esc(u.name)}</b> · ${esc(u.email)} · ${esc(u.role)} · ${u.active ? pill('active') : pill('suspended')}${u.role === 'admin' ? '' : u.active ? act('user-status', u.id, 'suspend', 'Suspend', 'Suspend this account?') : act('user-status', u.id, 'restore', 'Restore')}</div>`).join('')}</section><h2>Support</h2><section class="card">${(data.support || []).map(s => `<div class="record"><b>${esc(s.name)}</b> · ${esc(s.email)} · ${pill(s.status)}<p>${esc(s.message)}</p><small>${when(s.created)}</small>${s.status === 'open' ? act('support-close', s.id, 'closed', 'Mark closed') : ''}</div>`).join('') || '<p>No messages.</p>'}</section><h2>Audit log</h2><section class="card">${(data.audits || []).map(a => `<div class="record">${esc(a.created)} · ${esc(a.email || 'system')} · ${esc(a.action)} · #${esc(a.target)}</div>`).join('') || '<p>No admin actions yet.</p>'}</section>`;
+}
+function viewContact() {
+  const who = me ? `<p>Signed in as ${esc(me.name)} · ${esc(me.email)}.</p>` : field('name', 'Your name', 'text', 'autocomplete="name" maxlength="200"') + field('email', 'Email', 'email', 'autocomplete="email" maxlength="200"');
+  return `<article class="card prose"><h1>Contact</h1><p>Safety concerns, privacy requests, and operator questions are stored for the administrator of this server. RideLink does not send email on its own. See the <a href="#privacy">Privacy policy</a>.</p>${form('support', who + area('message', 'Message', {max:2000}), 'Send message')}</article>`;
+}
+async function view(page, id, params) {
+  if (!PAGES.includes(page)) return notFound();
+  if ((page === 'login' || page === 'register') && me) { sessionStorage.removeItem('next'); go('#dashboard'); return null; }
+  if (page === 'home') return viewHome(params);
+  if (page === 'request') return viewRequest();
+  if (page === 'offer') return viewOffer(params);
+  if (page === 'guest') return viewGuest();
+  if (page === 'login' || page === 'register') return viewAuth(page);
+  if (page === 'dashboard') return me ? viewDashboard() : bounce();
+  if (page === 'account') return me ? viewAccount() : bounce();
+  if (page === 'inbox') return me ? viewInbox() : bounce();
+  if (page === 'admin') return me ? viewAdmin() : bounce();
+  if (page === 'trip') return viewTrip(id);
+  if (page === 'booking') return me ? viewBooking(id) : bounce();
+  if (page === 'how' || page === 'safety' || page === 'help' || page === 'terms' || page === 'privacy' || page === 'contact') return page === 'contact' ? viewContact() : `<article class="card prose"><h1>${INFO[page].title}</h1>${INFO[page].html}</article>`;
+  return notFound();
+}
+async function render() {
+  const gen = ++renderGen;
+  const {page, id, params} = parseRoute();
+  if (!['login', 'register', 'dashboard', 'account', 'inbox', 'booking', 'admin'].includes(page)) sessionStorage.removeItem('next');
+  nav.classList.remove('open');
+  menuBtn.setAttribute('aria-expanded', 'false');
+  document.title = (TITLES[page] || 'Page') + ' · RideLink SA';
+  app.setAttribute('aria-busy', 'true');
+  app.innerHTML = '<p>Loading…</p>';
+  try {
+    if (me) {
+      try {
+        const fresh = await api('me');
+        if (gen !== renderGen) return;
+        me = fresh;
+      } catch (e) {
+        if (gen !== renderGen) return;
+        if (e.message === 'Account disabled') me = null;
+        else throw e;
+      }
+    }
+    navigation(page);
+    const html = await view(page, id, params);
+    if (gen !== renderGen || html == null) return;
+    app.innerHTML = html;
+    app.focus({preventScroll:true});
+    window.scrollTo(0, 0);
+  } catch (e) {
+    if (gen !== renderGen) return;
+    if (e.message === 'Account disabled') me = null;
+    navigation(page);
+    app.innerHTML = `<div class="notice">${esc(e.message || 'Something went wrong')}</div><p><a class="btn" href="#home">Home</a> <a class="btn secondary" href="#help">Help</a></p>`;
+  } finally {
+    if (gen === renderGen) app.removeAttribute('aria-busy');
+  }
+}
+function applySearch(f) {
+  const q = new URLSearchParams();
+  for (const [k, v] of new FormData(f)) {
+    const s = String(v).trim();
+    if (!s || (k === 'type' && s === 'All')) continue;
+    q.set(k, s);
+  }
+  go('#home' + (q.toString() ? '?' + q.toString() : ''));
+}
+function consumeNext() {
+  const next = sessionStorage.getItem('next') || '#dashboard';
+  sessionStorage.removeItem('next');
+  if (!next.startsWith('#') || next.startsWith('#login') || next.startsWith('#register')) go('#dashboard');
+  else go(next);
+}
+app.addEventListener('submit', async e => {
+  const f = e.target;
+  if (!(f instanceof HTMLFormElement)) return;
+  if (f.dataset.search) { e.preventDefault(); applySearch(f); return; }
+  if (!f.dataset.endpoint) return;
+  e.preventDefault();
+  const ep = f.dataset.endpoint;
+  const d = Object.fromEntries(new FormData(f));
+  const btn = f.querySelector('button');
+  btn.disabled = true;
+  try {
+    for (const k of MONEY) if (k in d) d[k] = toCents(d[k]);
+    for (const k of INT) if (k in d) {
+      if (!/^\d+$/.test(String(d[k]))) throw Error('Enter a whole number');
+      d[k] = Number(d[k]);
+    }
+    if (ep === 'guest-message') d.secret = document.querySelector('[name=secret]').value.trim();
+    const r = await api(ep, d);
+    if (ep === 'register' || ep === 'login') { me = await api('me'); consumeNext(); return; }
+    if (ep === 'book' || ep === 'request') {
+      f.outerHTML = `<div class="notice"><b>Saved · reference #${esc(r.reference)}</b><p>Keep this private access code. Anyone with it can view or cancel this ${esc(r.type)}.</p><code>${esc(r.secret)}</code><p><a href="#guest">Track with the code</a>${me ? ' · <a href="#dashboard">Open dashboard</a>' : ''}</p></div>`;
+      return;
+    }
+    if (ep === 'guest') { showGuest(r); return; }
+    if (ep === 'guest-message') { showGuest(await api('guest', {secret:d.secret})); notify('Message sent'); return; }
+    if (ep === 'support') { f.outerHTML = '<div class="notice">Message sent to the server administrator.</div>'; return; }
+    if (ep === 'account/delete') { me = null; go('#home'); notify('Account deleted'); return; }
+    if (ep === 'account' || ep === 'password') me = await api('me');
+    notify('Saved');
+    await render();
+  } catch (err) { notify(err.message); }
+  finally { if (btn.isConnected) btn.disabled = false; }
+});
+document.addEventListener('click', async e => {
+  const link = e.target.closest('a');
+  if (link && (link.closest('#nav') || link.closest('#foot'))) {
+    nav.classList.remove('open');
+    menuBtn.setAttribute('aria-expanded', 'false');
+  }
+  if (link && link.dataset.next) sessionStorage.setItem('next', location.hash);
+  const b = e.target.closest('button');
+  if (!b || b.id === 'menu') return;
+  if (b.dataset.confirm && !window.confirm(b.dataset.confirm)) return;
+  if (!b.dataset.action) return;
+  b.disabled = true;
+  try {
+    if (b.dataset.action === 'logout') { await api('logout', {}); me = null; go('#home'); notify('Signed out'); return; }
+    if (b.dataset.action === 'guest-action') {
+      const secret = document.querySelector('[name=secret]').value.trim();
+      await api('guest-action', {secret, action:b.dataset.value});
+      showGuest(await api('guest', {secret}));
+      notify('Updated');
+      return;
+    }
+    const payload = {action:b.dataset.value || ''};
+    if (b.dataset.id) payload.id = Number(b.dataset.id);
+    await api(b.dataset.action, payload);
+    notify('Updated');
+    await render();
+  } catch (err) { notify(err.message); }
+  finally { if (b.isConnected) b.disabled = false; }
+});
+menuBtn.addEventListener('click', () => {
+  const open = nav.classList.toggle('open');
+  menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+});
+window.addEventListener('hashchange', () => render());
+(async () => {
+  try { me = await api('me'); } catch { me = null; }
+  await render();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+})();

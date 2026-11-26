@@ -1,99 +1,693 @@
-import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, mimetypes
+import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, time, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
-ROOT=Path(__file__).parent; DB=Path(os.environ.get('DB_PATH',ROOT/'ridelink.db')); PUBLIC=ROOT/'public'
+from urllib.parse import urlparse, parse_qs, unquote
+
+ROOT = Path(__file__).parent
+DB = Path(os.environ.get('DB_PATH', ROOT / 'ridelink.db'))
+PUBLIC = ROOT / 'public'
+SAST = datetime.timezone(datetime.timedelta(hours=2))
+KINDS = ('Private motorist', 'Long-distance taxi', 'Seven-seater', 'Shuttle')
+METHODS = ('Cash', 'PayShap', 'EFT', 'Card (external)', 'Free')
+EXPENSES = ('Fuel', 'Tolls', 'Maintenance', 'Insurance', 'Other')
+ACTIVE_BOOKINGS = ('pending', 'accepted', 'boarded')
+SEAT_BOOKINGS = ('accepted', 'boarded', 'completed')
+CSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+_hits = {}
+_hit_lock = threading.Lock()
+
+
 def db():
- c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
-def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
-def hashpw(p,s): return hashlib.scrypt(p.encode(),salt=bytes.fromhex(s),n=16384,r=8,p=1).hex()
+    c = sqlite3.connect(DB, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA foreign_keys=ON')
+    c.execute('PRAGMA busy_timeout=5000')
+    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('PRAGMA synchronous=NORMAL')
+    return c
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def sast_now():
+    return datetime.datetime.now(SAST).replace(tzinfo=None)
+
+def sast_stamp():
+    return sast_now().isoformat(timespec='minutes')
+
+def hashpw(password, salt):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+
+def ensure_column(c, table, name, definition):
+    have = {row[1] for row in c.execute(f'PRAGMA table_info({table})')}
+    if name not in have:
+        c.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+
 def init():
- with db() as c:
-  c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,phone TEXT,salt TEXT,pw TEXT,role TEXT DEFAULT 'user');
+    with db() as c:
+        c.executescript('''
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,phone TEXT,salt TEXT,pw TEXT,role TEXT DEFAULT 'user');
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires TEXT);
 CREATE TABLE IF NOT EXISTS vehicles(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),make TEXT,plate TEXT,seats INTEGER,kind TEXT,status TEXT DEFAULT 'pending',notes TEXT DEFAULT '',expiry TEXT);
 CREATE TABLE IF NOT EXISTS trips(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),vehicle INTEGER REFERENCES vehicles(id),origin TEXT,destination TEXT,departure TEXT,seats INTEGER,price INTEGER,status TEXT DEFAULT 'open',notes TEXT);
 CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY,trip INTEGER REFERENCES trips(id),uid INTEGER REFERENCES users(id),name TEXT,phone TEXT,seats INTEGER,total INTEGER,status TEXT DEFAULT 'pending',payment TEXT DEFAULT 'unpaid',method TEXT DEFAULT '',secret TEXT UNIQUE,created TEXT);
 CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),name TEXT,phone TEXT,origin TEXT,destination TEXT,departure TEXT,seats INTEGER,budget INTEGER,secret TEXT UNIQUE,status TEXT DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),trip INTEGER REFERENCES trips(id),category TEXT,amount INTEGER,created TEXT);
-CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY,uid INTEGER,action TEXT,target INTEGER,created TEXT);''')
-  email=os.getenv('ADMIN_EMAIL'); pw=os.getenv('ADMIN_PASSWORD')
-  if email and pw and len(pw)>=12:
-   s=secrets.token_hex(16); c.execute('INSERT OR IGNORE INTO users(name,email,phone,salt,pw,role) VALUES(?,?,?,?,?,?)',('Administrator',email.lower(),'',s,hashpw(pw,s),'admin'))
-def rows(c,q,a=()): return [dict(r) for r in c.execute(q,a)]
-def require(ok,msg='Not authorised',status=403):
- if not ok: raise ValueError((status,msg))
-def txt(d,k,n=200):
- v=str(d.get(k,'')).strip(); require(0<len(v)<=n,'Invalid '+k,400); return v
-def num(d,k,lo,hi):
- v=d.get(k); require(type(v)==int and lo<=v<=hi,'Invalid '+k,400); return v
+CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY,uid INTEGER,action TEXT,target INTEGER,created TEXT);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,booking INTEGER REFERENCES bookings(id),uid INTEGER,name TEXT,body TEXT,created TEXT);
+CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),body TEXT,href TEXT,created TEXT,seen INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS support(id INTEGER PRIMARY KEY,uid INTEGER,name TEXT,email TEXT,message TEXT,created TEXT,status TEXT DEFAULT 'open');
+CREATE INDEX IF NOT EXISTS idx_bookings_trip ON bookings(trip);
+CREATE INDEX IF NOT EXISTS idx_bookings_uid ON bookings(uid);
+CREATE INDEX IF NOT EXISTS idx_messages_booking ON messages(booking);
+CREATE INDEX IF NOT EXISTS idx_notifications_uid ON notifications(uid, seen);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
+''')
+        ensure_column(c, 'users', 'active', 'INTEGER NOT NULL DEFAULT 1')
+        ensure_column(c, 'trips', 'request_id', 'INTEGER')
+        ensure_column(c, 'requests', 'trip', 'INTEGER')
+        c.execute('DELETE FROM sessions WHERE expires<=?', (now(),))
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=90)).isoformat()
+        c.execute('DELETE FROM notifications WHERE created<?', (cutoff,))
+        email = os.getenv('ADMIN_EMAIL')
+        pw = os.getenv('ADMIN_PASSWORD')
+        has_admin = c.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone()
+        if email and pw and len(pw) >= 12:
+            if not c.execute('SELECT id FROM users WHERE email=?', (email.lower(),)).fetchone():
+                salt = secrets.token_hex(16)
+                c.execute('INSERT OR IGNORE INTO users(name,email,phone,salt,pw,role) VALUES(?,?,?,?,?,?)', ('Administrator', email.lower(), '', salt, hashpw(pw, salt), 'admin'))
+        elif not has_admin:
+            print('No admin bootstrap: set ADMIN_EMAIL and ADMIN_PASSWORD (12+ characters) before first start.', flush=True)
+
+def rows(c, q, a=()):
+    return [dict(r) for r in c.execute(q, a)]
+
+def scalar(c, q, a=()):
+    return c.execute(q, a).fetchone()[0]
+
+def require(ok, msg='Not authorised', status=403):
+    if not ok:
+        raise ValueError((status, msg))
+
+def txt(d, k, n=200):
+    v = ' '.join(str(d.get(k, '')).split())
+    require(0 < len(v) <= n, 'Invalid ' + k, 400)
+    return v
+
+def block(d, k, n=1000, required=True):
+    v = str(d.get(k, '')).strip()
+    require(len(v) <= n and (not required or len(v) > 0), 'Invalid ' + k, 400)
+    return v
+
+def num(d, k, lo, hi):
+    v = d.get(k)
+    require(type(v) is int and lo <= v <= hi, 'Invalid ' + k, 400)
+    return v
+
 def departure(d):
- v=txt(d,'departure',30)
- try: t=datetime.datetime.fromisoformat(v); require(t.tzinfo is None and t>datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=2))).replace(tzinfo=None),'Departure must be in the future (SAST)',400)
- except ValueError: raise ValueError((400,'Enter a future departure in SAST'))
- return v
+    v = txt(d, 'departure', 30)
+    try:
+        t = datetime.datetime.fromisoformat(v)
+        require(t.tzinfo is None and t > sast_now(), 'Departure must be in the future (SAST)', 400)
+    except ValueError as e:
+        if e.args and isinstance(e.args[0], tuple):
+            raise
+        raise ValueError((400, 'Enter a future departure in SAST'))
+    return v
+
+def notify_user(c, uid, body, href):
+    if not uid:
+        return
+    if not str(href).startswith('#'):
+        href = '#inbox'
+    c.execute('INSERT INTO notifications(uid,body,href,created,seen) VALUES(?,?,?,?,0)', (uid, body[:300], href, now()))
+
+def limit(key, count, window):
+    moment = time.monotonic()
+    with _hit_lock:
+        arr = [t for t in _hits.get(key, []) if moment - t < window]
+        if len(arr) >= count:
+            raise ValueError((429, 'Too many requests, try again shortly'))
+        arr.append(moment)
+        _hits[key] = arr
+        if len(_hits) > 10000:
+            _hits.clear()
+
+def email_ok(email):
+    return re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email) is not None
+
+def qint(query, name):
+    raw = str(query.get(name, '')).strip()
+    require(raw.isdigit() and 1 <= int(raw) <= 2**31, 'Invalid ' + name, 400)
+    return int(raw)
+
+def message_rows(c, bid, uid, guest=False):
+    out = []
+    for m in rows(c, 'SELECT id,name,body,created,uid FROM messages WHERE booking=? ORDER BY id', (bid,)):
+        m['mine'] = (m['uid'] is None) if guest else m['uid'] == uid
+        del m['uid']
+        out.append(m)
+    return out
+
+def public_trips(c, query):
+    q = """SELECT t.*,v.make,v.kind,u.name AS driver,
+      max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
+      FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid
+      WHERE t.status='open' AND v.status='approved' AND v.expiry>=substr(t.departure,1,10) AND t.departure>?"""
+    args = [sast_stamp()]
+    origin = str(query.get('from', '')).strip().lower().replace('%', '').replace('_', '')
+    dest = str(query.get('to', '')).strip().lower().replace('%', '').replace('_', '')
+    date = str(query.get('date', '')).strip()
+    kind = str(query.get('kind', '')).strip()
+    if origin:
+        q += ' AND lower(t.origin) LIKE ?'
+        args.append('%' + origin + '%')
+    if dest:
+        q += ' AND lower(t.destination) LIKE ?'
+        args.append('%' + dest + '%')
+    if date:
+        require(re.fullmatch(r'\d{4}-\d{2}-\d{2}', date) is not None, 'Invalid date', 400)
+        q += ' AND t.departure LIKE ?'
+        args.append(date + '%')
+    if kind and kind != 'All':
+        require(kind in KINDS, 'Invalid kind', 400)
+        q += ' AND v.kind=?'
+        args.append(kind)
+    q += ' ORDER BY departure'
+    return rows(c, q, args)
+
+def trip_detail(c, tid, uid):
+    t = c.execute('''SELECT t.id,t.uid,t.origin,t.destination,t.departure,t.seats,t.price,t.notes,t.status,
+      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,
+      max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
+      FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?''', (tid,)).fetchone()
+    require(t, 'Trip not found', 404)
+    live = t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
+    require(live or uid == t['uid'], 'Trip not found', 404)
+    return {
+        'id': t['id'], 'uid': t['uid'], 'origin': t['origin'], 'destination': t['destination'], 'departure': t['departure'],
+        'seats': t['seats'], 'price': t['price'], 'notes': t['notes'] or '', 'status': t['status'], 'make': t['make'],
+        'kind': t['kind'], 'driver': t['driver'], 'available': t['available'], 'bookable': bool(live and t['available'] > 0 and uid != t['uid'])
+    }
+
+def load_booking(c, bid):
+    return c.execute('''SELECT b.id,b.trip,b.uid AS passenger,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,b.created,
+      t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,v.status AS verification,v.expiry
+      FROM bookings b JOIN trips t ON t.id=b.trip JOIN vehicles v ON v.id=t.vehicle WHERE b.id=?''', (bid,)).fetchone()
+
+def booking_view(c, b, uid):
+    data = {
+        'id': b['id'], 'trip': b['trip'], 'name': b['name'], 'seats': b['seats'], 'total': b['total'], 'status': b['status'],
+        'payment': b['payment'], 'method': b['method'], 'created': b['created'], 'origin': b['origin'], 'destination': b['destination'],
+        'departure': b['departure'], 'trip_status': b['trip_status'], 'role': 'driver' if b['owner'] == uid else 'passenger'
+    }
+    if data['role'] == 'driver':
+        data['phone'] = b['phone']
+    data['messages'] = message_rows(c, b['id'], uid)
+    return data
+
+def apply_booking_action(c, b, action, actor):
+    transitions = {'pending': ['accepted', 'rejected', 'cancelled'], 'accepted': ['boarded', 'cancelled'], 'boarded': ['completed']}
+    require(action in transitions.get(b['status'], []), 'Invalid transition', 409)
+    if actor is None:
+        require(action == 'cancelled', 'Invalid transition', 409)
+    else:
+        require(b['owner'] == actor or (action == 'cancelled' and b['passenger'] == actor), 'Not authorised', 403)
+    if action == 'accepted':
+        used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (b['trip'],))
+        require(b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
+    c.execute('UPDATE bookings SET status=? WHERE id=?', (action, b['id']))
+    if actor != b['passenger']:
+        notify_user(c, b['passenger'], f'Your booking was {action}.', f"#booking/{b['id']}")
+    if actor != b['owner']:
+        notify_user(c, b['owner'], f"{b['name']} updated a booking ({action}).", f"#booking/{b['id']}")
+
+def create_booking(c, d, u, uid):
+    c.execute('BEGIN IMMEDIATE')
+    name = u['name'] if u else txt(d, 'name')
+    phone = u['phone'] if u else txt(d, 'phone', 30)
+    require(phone, 'Add a phone number before booking', 400)
+    seats = num(d, 'seats', 1, 22)
+    tid = num(d, 'trip', 1, 2**31)
+    t = c.execute("SELECT t.*,v.status AS verification,v.expiry FROM trips t JOIN vehicles v ON v.id=t.vehicle WHERE t.id=?", (tid,)).fetchone()
+    require(t and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp(), 'Trip unavailable', 409)
+    require(t['uid'] != uid, 'Cannot book your own trip', 400)
+    if uid:
+        require(not c.execute("SELECT id FROM bookings WHERE trip=? AND uid=? AND status IN ('pending','accepted','boarded')", (tid, uid)).fetchone(), 'You already have an active booking on this trip', 409)
+    require(not c.execute("SELECT id FROM bookings WHERE trip=? AND phone=? AND status IN ('pending','accepted','boarded')", (tid, phone)).fetchone(), 'You already have an active booking on this trip', 409)
+    used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (tid,))
+    require(seats <= t['seats'] - used, 'Not enough seats', 409)
+    secret = secrets.token_urlsafe(24)
+    cur = c.execute('INSERT INTO bookings(trip,uid,name,phone,seats,total,secret,created) VALUES(?,?,?,?,?,?,?,?)', (tid, uid, name, phone, seats, seats * t['price'], secret, now()))
+    notify_user(c, t['uid'], f'New seat request from {name}.', f"#booking/{cur.lastrowid}")
+    return {'reference': cur.lastrowid, 'secret': secret, 'type': 'booking'}
+
+def session_cookie(value, max_age):
+    bits = [f'sid={value}', 'HttpOnly', 'SameSite=Strict', 'Path=/', f'Max-Age={max_age}']
+    if os.getenv('SECURE_COOKIE') == '1':
+        bits.append('Secure')
+    return '; '.join(bits)
+
+def content_type(path):
+    if path.name == 'manifest.json':
+        return 'application/manifest+json'
+    return {
+        '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+        '.json': 'application/json', '.png': 'image/png', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8'
+    }.get(path.suffix.lower(), 'application/octet-stream')
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 class Handler(BaseHTTPRequestHandler):
- def reply(self,data,status=200,cookie=None):
-  b=json.dumps(data).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Length',str(len(b)))
-  if cookie:self.send_header('Set-Cookie',cookie)
-  self.end_headers(); self.wfile.write(b)
- def do_GET(self): self.handle_request()
- def do_POST(self): self.handle_request()
- def handle_request(self):
-  p=urlparse(self.path); path=p.path
-  if not path.startswith('/api/'):
-   if self.command!='GET': return self.reply({'error':'Method not allowed'},405)
-   f=(PUBLIC/(path.lstrip('/') or 'index.html')).resolve()
-   if not f.is_relative_to(PUBLIC) or not f.is_file(): return self.reply({'error':'Not found'},404)
-   b=f.read_bytes(); self.send_response(200); self.send_header('Content-Type',mimetypes.guess_type(f)[0] or 'application/octet-stream'); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"); self.end_headers(); self.wfile.write(b); return
-  try:
-   d={}; post=self.command=='POST'
-   if post:
-    origin=self.headers.get('Origin'); require(not origin or urlparse(origin).netloc==self.headers.get('Host'),'Invalid origin'); require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required',415); size=int(self.headers.get('Content-Length',0)); require(0<size<=65536,'Invalid request size',400); d=json.loads(self.rfile.read(size)); require(isinstance(d,dict),'Invalid body',400)
-   with db() as c:
-    token=next((x.strip()[4:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('sid=')),''); u=c.execute('SELECT users.id,name,email,phone,role FROM sessions JOIN users ON users.id=sessions.uid WHERE token=? AND expires>?',(hashlib.sha256(token.encode()).hexdigest(),now())).fetchone(); uid=u['id'] if u else None
-    if post and path in ['/api/register','/api/login']:
-     email=txt(d,'email').lower(); pw=txt(d,'password',128)
-     if path.endswith('register'):
-      require(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) and len(pw)>=10,'Valid email and password of at least 10 characters required',400); s=secrets.token_hex(16); c.execute('INSERT INTO users(name,email,phone,salt,pw) VALUES(?,?,?,?,?)',(txt(d,'name'),email,txt(d,'phone',30),s,hashpw(pw,s)))
-     a=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone(); require(a and hmac.compare_digest(hashpw(pw,a['salt']),a['pw']),'Invalid credentials',401); token=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),a['id'],(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=7)).isoformat())); c.commit(); return self.reply({'ok':True},cookie='sid='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+('; Secure' if os.getenv('SECURE_COOKIE')=='1' else ''))
-    if post and path=='/api/logout': c.execute('DELETE FROM sessions WHERE token=?',(hashlib.sha256(token.encode()).hexdigest(),)); c.commit(); return self.reply({'ok':True},cookie='sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict')
-    if not post and path=='/api/me': return self.reply(dict(u) if u else None)
-    if not post and path=='/api/trips':
-     return self.reply(rows(c,"SELECT t.*,v.make,v.kind,u.name AS driver,t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0) AS available FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.status='open' AND v.status='approved' AND v.expiry>=substr(t.departure,1,10) AND t.departure>? ORDER BY departure",(datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=2))).replace(tzinfo=None).isoformat(timespec='minutes'),)))
-    if not post and path=='/api/requests': return self.reply(rows(c,"SELECT id,origin,destination,departure,seats,budget FROM requests WHERE status='open' ORDER BY departure"))
-    if post and path in ['/api/book','/api/request']:
-     c.execute('BEGIN IMMEDIATE'); name=u['name'] if u else txt(d,'name'); phone=u['phone'] if u else txt(d,'phone',30); seats=num(d,'seats',1,22); secret=secrets.token_urlsafe(24)
-     if path.endswith('book'):
-      t=c.execute("SELECT t.*,v.status AS verification,v.expiry FROM trips t JOIN vehicles v ON v.id=t.vehicle WHERE t.id=?",(num(d,'trip',1,2**31),)).fetchone(); require(t and t['status']=='open' and t['verification']=='approved' and t['expiry']>=t['departure'][:10] and t['departure']>datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=2))).replace(tzinfo=None).isoformat(timespec='minutes'),'Trip unavailable',409); require(t['uid']!=uid,'Cannot book your own trip',400); used=c.execute("SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')",(t['id'],)).fetchone()[0]; require(seats<=t['seats']-used,'Not enough seats',409); cur=c.execute('INSERT INTO bookings(trip,uid,name,phone,seats,total,secret,created) VALUES(?,?,?,?,?,?,?,?)',(t['id'],uid,name,phone,seats,seats*t['price'],secret,now()))
-     else: cur=c.execute('INSERT INTO requests(uid,name,phone,origin,destination,departure,seats,budget,secret) VALUES(?,?,?,?,?,?,?,?,?)',(uid,name,phone,txt(d,'origin'),txt(d,'destination'),departure(d),seats,num(d,'budget',0,10000000),secret))
-     c.commit(); return self.reply({'reference':cur.lastrowid,'secret':secret,'type':'booking' if path.endswith('book') else 'request'})
-    if post and path=='/api/guest':
-     secret=txt(d,'secret'); b=c.execute('SELECT b.id,b.status,b.seats,b.total,b.payment,t.origin,t.destination,t.departure FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?',(secret,)).fetchone(); r=c.execute('SELECT id,status,origin,destination,departure,seats,budget FROM requests WHERE secret=?',(secret,)).fetchone(); require(b or r,'Reference not found',404); return self.reply(dict(b or r))
-    require(u,'Sign in required',401)
-    if not post and path=='/api/dashboard':
-     return self.reply({'vehicles':rows(c,'SELECT * FROM vehicles WHERE uid=?',(uid,)),'trips':rows(c,'SELECT * FROM trips WHERE uid=? ORDER BY departure DESC',(uid,)),'bookings':rows(c,'SELECT b.id,b.trip,b.seats,b.total,b.status,b.payment,b.method,t.origin,t.destination,t.departure FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.uid=? ORDER BY b.id DESC',(uid,)),'incoming':rows(c,'SELECT b.id,b.trip,b.name,b.seats,b.total,b.status,b.payment,b.method,t.origin,t.destination FROM bookings b JOIN trips t ON t.id=b.trip WHERE t.uid=? ORDER BY b.id DESC',(uid,)),'expenses':rows(c,'SELECT * FROM expenses WHERE uid=?',(uid,)),'requests':rows(c,'SELECT id,origin,destination,departure,seats,budget,status FROM requests WHERE uid=?',(uid,))})
-    if post and path=='/api/vehicle':
-     kind=txt(d,'kind'); require(kind in ['Private motorist','Long-distance taxi','Seven-seater','Shuttle'],'Invalid type',400); c.execute('INSERT INTO vehicles(uid,make,plate,seats,kind,notes) VALUES(?,?,?,?,?,?)',(uid,txt(d,'make'),txt(d,'plate',20).upper(),num(d,'seats',1,22),kind,txt(d,'notes',1000))); return self.reply({'ok':True})
-    if not post and path=='/api/admin': require(u['role']=='admin'); return self.reply(rows(c,'SELECT v.*,u.name,u.email FROM vehicles v JOIN users u ON u.id=v.uid ORDER BY v.id DESC'))
-    if post and path=='/api/verify':
-     require(u['role']=='admin'); status=txt(d,'status'); require(status in ['approved','rejected','suspended'],'Invalid status',400); expiry=txt(d,'expiry',10); require(re.fullmatch(r'\d{4}-\d{2}-\d{2}',expiry) and datetime.date.fromisoformat(expiry)>=datetime.date.today(),'Valid expiry required',400); vid=num(d,'vehicle',1,2**31); c.execute('UPDATE vehicles SET status=?,expiry=? WHERE id=?',(status,expiry,vid)); c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)',(uid,status,vid,now())); return self.reply({'ok':True})
-    if post and path=='/api/trip':
-     v=c.execute('SELECT * FROM vehicles WHERE id=? AND uid=?',(num(d,'vehicle',1,2**31),uid)).fetchone(); dep=departure(d); require(v and v['status']=='approved' and v['expiry']>=dep[:10],'Approved vehicle with current verification required'); c.execute('INSERT INTO trips(uid,vehicle,origin,destination,departure,seats,price,notes) VALUES(?,?,?,?,?,?,?,?)',(uid,v['id'],txt(d,'origin'),txt(d,'destination'),dep,num(d,'seats',1,v['seats']),num(d,'price',0,10000000),str(d.get('notes',''))[:1000])); return self.reply({'ok':True})
-    if post and path=='/api/booking-action':
-     c.execute('BEGIN IMMEDIATE'); b=c.execute('SELECT b.*,t.uid AS owner,t.seats AS capacity,t.status AS tripstatus,v.status AS verification,v.expiry,t.departure FROM bookings b JOIN trips t ON t.id=b.trip JOIN vehicles v ON v.id=t.vehicle WHERE b.id=?',(num(d,'id',1,2**31),)).fetchone(); require(b,'Booking not found',404); action=txt(d,'action'); require(b['owner']==uid or (action=='cancelled' and b['uid']==uid)); transitions={'pending':['accepted','rejected','cancelled'],'accepted':['boarded','cancelled'],'boarded':['completed']}; require(action in transitions.get(b['status'],[]),'Invalid transition',409)
-     if action=='accepted':
-      used=c.execute("SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')",(b['trip'],)).fetchone()[0]; require(b['tripstatus']=='open' and b['verification']=='approved' and b['expiry']>=b['departure'][:10] and used+b['seats']<=b['capacity'],'No seats or verification unavailable',409)
-     c.execute('UPDATE bookings SET status=? WHERE id=?',(action,b['id'])); return self.reply({'ok':True})
-    if post and path=='/api/payment':
-     bid=num(d,'id',1,2**31); method=txt(d,'method'); require(method in ['Cash','PayShap','EFT','Card (external)','Free'],'Invalid method',400); b=c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.id=?',(bid,)).fetchone(); require(b and b['owner']==uid and b['status'] in ['accepted','boarded','completed']); require(method!='Free' or b['total']==0,'Nonzero fare',400); c.execute("UPDATE bookings SET payment='recorded',method=? WHERE id=?",(method,bid)); return self.reply({'ok':True})
-    if post and path=='/api/expense':
-     tid=num(d,'trip',1,2**31); require(c.execute('SELECT id FROM trips WHERE id=? AND uid=?',(tid,uid)).fetchone()); c.execute('INSERT INTO expenses(uid,trip,category,amount,created) VALUES(?,?,?,?,?)',(uid,tid,txt(d,'category'),num(d,'amount',1,100000000),now())); return self.reply({'ok':True})
-    if post and path=='/api/complete-trip':
-     tid=num(d,'id',1,2**31); c.execute('BEGIN IMMEDIATE'); require(c.execute("SELECT id FROM trips WHERE id=? AND uid=? AND status='open'",(tid,uid)).fetchone()); c.execute("UPDATE trips SET status='completed' WHERE id=?",(tid,)); c.execute("UPDATE bookings SET status='completed' WHERE trip=? AND status='boarded'",(tid,)); c.execute("UPDATE bookings SET status='cancelled' WHERE trip=? AND status IN ('pending','accepted')",(tid,)); return self.reply({'ok':True})
-    return self.reply({'error':'Not found'},404)
-  except ValueError as e:
-   arg=e.args[0] if e.args else ''; status,msg=arg if isinstance(arg,tuple) else (400,'Invalid request'); self.reply({'error':msg},status)
-  except sqlite3.IntegrityError: self.reply({'error':'Duplicate or invalid record'},409)
-  except Exception as e: print(type(e).__name__,flush=True); self.reply({'error':'Server error'},500)
-if __name__=='__main__': init(); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
+    def headers_common(self, mime, length, cache):
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(length))
+        self.send_header('Cache-Control', cache)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Permissions-Policy', 'geolocation=(), camera=(), microphone=()')
+        self.send_header('Content-Security-Policy', CSP)
+
+    def reply(self, data, status=200, cookie=None):
+        if getattr(self, '_sent', False):
+            return
+        self._sent = True
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.headers_common('application/json; charset=utf-8', len(body), 'no-store')
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def write(self, c, data, status=200, cookie=None):
+        c.commit()
+        self.reply(data, status, cookie)
+
+    def serve_file(self, path):
+        if getattr(self, '_sent', False):
+            return
+        self._sent = True
+        body = path.read_bytes()
+        cache = 'public, max-age=86400' if path.suffix.lower() in {'.png', '.webp', '.svg'} else 'no-cache'
+        self.send_response(200)
+        self.headers_common(content_type(path), len(body), cache)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def serve_static(self, path):
+        if path == '/favicon.ico':
+            path = '/icon-192.png'
+        rel = path.lstrip('/') or 'index.html'
+        target = (PUBLIC / rel).resolve()
+        try:
+            inside = target.is_relative_to(PUBLIC)
+        except ValueError:
+            inside = False
+        if inside and target.is_file():
+            return self.serve_file(target)
+        if self.command == 'GET' and '.' not in Path(rel).name:
+            return self.serve_file(PUBLIC / 'index.html')
+        self.reply({'error': 'Not found'}, 404)
+
+    def client_ip(self):
+        if os.getenv('TRUST_PROXY') == '1':
+            fwd = (self.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+            if fwd:
+                return fwd[:64]
+        return self.client_address[0]
+
+    def read_json(self):
+        origin = self.headers.get('Origin')
+        require(not origin or urlparse(origin).netloc == (self.headers.get('Host') or ''), 'Invalid origin', 403)
+        require(self.headers.get('Content-Type', '').split(';')[0] == 'application/json', 'JSON required', 415)
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            raise ValueError((400, 'Invalid request size'))
+        require(0 < size <= 65536, 'Invalid request size', 400)
+        try:
+            d = json.loads(self.rfile.read(size))
+        except json.JSONDecodeError:
+            raise ValueError((400, 'Invalid JSON'))
+        require(isinstance(d, dict), 'Invalid body', 400)
+        return d
+
+    def issue_session(self, c, user):
+        token = secrets.token_urlsafe(32)
+        c.execute('INSERT INTO sessions VALUES(?,?,?)', (hashlib.sha256(token.encode()).hexdigest(), user['id'], (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)).isoformat()))
+        self.write(c, {'ok': True}, cookie=session_cookie(token, 604800))
+
+    def dispatch(self, c, path, post, query, d, u, uid, hashed, disabled, ip):
+        if post and path in ('/api/register', '/api/login'):
+            limit(('reg:' if path.endswith('register') else 'login:') + ip, 8 if path.endswith('register') else 30, 600)
+            email = txt(d, 'email').lower()
+            pw = txt(d, 'password', 128)
+            if path.endswith('register'):
+                require(email_ok(email) and len(pw) >= 10, 'Valid email and password of at least 10 characters required', 400)
+                require(not c.execute('SELECT id FROM users WHERE email=?', (email,)).fetchone(), 'An account with that email already exists', 409)
+                salt = secrets.token_hex(16)
+                c.execute('INSERT INTO users(name,email,phone,salt,pw) VALUES(?,?,?,?,?)', (txt(d, 'name'), email, txt(d, 'phone', 30), salt, hashpw(pw, salt)))
+            user = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+            if user:
+                ok = hmac.compare_digest(hashpw(pw, user['salt']), user['pw'])
+            else:
+                hashpw(pw, '00' * 16)
+                ok = False
+            require(ok, 'Invalid credentials', 401)
+            require(user['active'] != 0, 'Account disabled', 403)
+            return self.issue_session(c, user)
+        if post and path == '/api/logout':
+            if hashed:
+                c.execute('DELETE FROM sessions WHERE token=?', (hashed,))
+            return self.write(c, {'ok': True}, cookie=session_cookie('', 0))
+        if not post and path == '/api/me':
+            if not u:
+                return self.reply(None)
+            return self.reply({'id': u['id'], 'name': u['name'], 'email': u['email'], 'phone': u['phone'], 'role': u['role'], 'unseen': scalar(c, 'SELECT COUNT(*) FROM notifications WHERE uid=? AND seen=0', (uid,))})
+        if not post and path == '/api/trips':
+            return self.reply(public_trips(c, query))
+        if not post and path == '/api/trip':
+            return self.reply(trip_detail(c, qint(query, 'id'), uid))
+        if not post and path == '/api/requests':
+            return self.reply(rows(c, "SELECT id,origin,destination,departure,seats,budget FROM requests WHERE status='open' ORDER BY departure"))
+        if post and path == '/api/book':
+            result = create_booking(c, d, u, uid)
+            return self.write(c, result)
+        if post and path == '/api/request':
+            name = u['name'] if u else txt(d, 'name')
+            phone = u['phone'] if u else txt(d, 'phone', 30)
+            secret = secrets.token_urlsafe(24)
+            cur = c.execute('INSERT INTO requests(uid,name,phone,origin,destination,departure,seats,budget,secret) VALUES(?,?,?,?,?,?,?,?,?)', (uid, name, phone, txt(d, 'origin'), txt(d, 'destination'), departure(d), num(d, 'seats', 1, 22), num(d, 'budget', 0, 10000000), secret))
+            return self.write(c, {'reference': cur.lastrowid, 'secret': secret, 'type': 'request'})
+        if post and path == '/api/guest':
+            secret = txt(d, 'secret', 200)
+            b = c.execute('''SELECT b.id,b.status,b.seats,b.total,b.payment,t.origin,t.destination,t.departure,u.name AS driver,u.phone AS driver_phone
+              FROM bookings b JOIN trips t ON t.id=b.trip JOIN users u ON u.id=t.uid WHERE b.secret=?''', (secret,)).fetchone()
+            if b:
+                data = dict(b)
+                if data['status'] not in ('accepted', 'boarded', 'completed'):
+                    data.pop('driver_phone', None)
+                data['messages'] = message_rows(c, b['id'], None, guest=True)
+                data['cancellable'] = b['status'] in ('pending', 'accepted')
+                return self.reply(data)
+            r = c.execute('SELECT id,status,origin,destination,departure,seats,budget FROM requests WHERE secret=?', (secret,)).fetchone()
+            require(r, 'Reference not found', 404)
+            data = dict(r)
+            data['cancellable'] = r['status'] in ('open', 'matched')
+            return self.reply(data)
+        if post and path == '/api/guest-action':
+            secret = txt(d, 'secret', 200)
+            require(txt(d, 'action') == 'cancelled', 'Invalid action', 400)
+            b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?', (secret,)).fetchone()
+            if b:
+                require(b['status'] in ('pending', 'accepted'), 'Invalid transition', 409)
+                c.execute("UPDATE bookings SET status='cancelled' WHERE id=?", (b['id'],))
+                notify_user(c, b['owner'], f"{b['name']} cancelled a booking.", f"#booking/{b['id']}")
+                return self.write(c, {'ok': True})
+            r = c.execute('SELECT * FROM requests WHERE secret=?', (secret,)).fetchone()
+            require(r, 'Reference not found', 404)
+            require(r['status'] in ('open', 'matched'), 'Invalid transition', 409)
+            c.execute("UPDATE requests SET status='cancelled' WHERE id=?", (r['id'],))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/guest-message':
+            limit('msg:' + ip, 40, 600)
+            secret = txt(d, 'secret', 200)
+            body = block(d, 'body', 1000)
+            b = c.execute('SELECT b.id,b.name,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?', (secret,)).fetchone()
+            require(b, 'Reference not found', 404)
+            c.execute('INSERT INTO messages(booking,uid,name,body,created) VALUES(?,?,?,?,?)', (b['id'], None, b['name'], body, now()))
+            notify_user(c, b['owner'], f"New message from {b['name']}.", f"#booking/{b['id']}")
+            return self.write(c, {'ok': True})
+        if post and path == '/api/support':
+            limit('support:' + ip, 8, 3600)
+            if u:
+                name, email = u['name'], u['email']
+            else:
+                name = txt(d, 'name')
+                email = txt(d, 'email').lower()
+                require(email_ok(email), 'Invalid email', 400)
+            c.execute('INSERT INTO support(uid,name,email,message,created) VALUES(?,?,?,?,?)', (uid, name, email, block(d, 'message', 2000), now()))
+            for admin in rows(c, "SELECT id FROM users WHERE role='admin' AND active=1"):
+                notify_user(c, admin['id'], 'New support message.', '#admin')
+            return self.write(c, {'ok': True})
+        if not u:
+            require(False, 'Account disabled' if disabled else 'Sign in required', 403 if disabled else 401)
+        if not post and path == '/api/dashboard':
+            return self.reply({
+                'vehicles': rows(c, 'SELECT * FROM vehicles WHERE uid=?', (uid,)),
+                'trips': rows(c, 'SELECT * FROM trips WHERE uid=? ORDER BY departure DESC', (uid,)),
+                'bookings': rows(c, 'SELECT b.id,b.trip,b.seats,b.total,b.status,b.payment,b.method,t.origin,t.destination,t.departure FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.uid=? ORDER BY b.id DESC', (uid,)),
+                'incoming': rows(c, 'SELECT b.id,b.trip,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,t.origin,t.destination FROM bookings b JOIN trips t ON t.id=b.trip WHERE t.uid=? ORDER BY b.id DESC', (uid,)),
+                'expenses': rows(c, 'SELECT * FROM expenses WHERE uid=?', (uid,)),
+                'requests': rows(c, 'SELECT id,origin,destination,departure,seats,budget,status,trip FROM requests WHERE uid=? ORDER BY id DESC', (uid,))
+            })
+        if not post and path == '/api/booking':
+            b = load_booking(c, qint(query, 'id'))
+            require(b and (b['passenger'] == uid or b['owner'] == uid), 'Booking not found', 404)
+            return self.reply(booking_view(c, b, uid))
+        if not post and path == '/api/messages':
+            b = load_booking(c, qint(query, 'booking'))
+            require(b and (b['passenger'] == uid or b['owner'] == uid), 'Booking not found', 404)
+            return self.reply(message_rows(c, b['id'], uid))
+        if not post and path == '/api/notifications':
+            return self.reply(rows(c, 'SELECT id,body,href,created,seen FROM notifications WHERE uid=? ORDER BY id DESC LIMIT 50', (uid,)))
+        if post and path == '/api/notifications/read':
+            c.execute('UPDATE notifications SET seen=1 WHERE uid=?', (uid,))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/account':
+            c.execute('UPDATE users SET name=?, phone=? WHERE id=?', (txt(d, 'name'), txt(d, 'phone', 30), uid))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/password':
+            limit('pw:' + str(uid), 10, 3600)
+            current = txt(d, 'current', 128)
+            password = txt(d, 'password', 128)
+            require(len(password) >= 10, 'Password must be at least 10 characters', 400)
+            user = c.execute('SELECT salt,pw FROM users WHERE id=?', (uid,)).fetchone()
+            require(hmac.compare_digest(hashpw(current, user['salt']), user['pw']), 'Current password is incorrect', 401)
+            salt = secrets.token_hex(16)
+            c.execute('UPDATE users SET salt=?, pw=? WHERE id=?', (salt, hashpw(password, salt), uid))
+            c.execute('DELETE FROM sessions WHERE uid=? AND token!=?', (uid, hashed))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/account/delete':
+            require(u['role'] != 'admin', 'Admin accounts cannot be deleted here', 403)
+            require(txt(d, 'confirm') == 'DELETE', 'Type DELETE to confirm', 400)
+            user = c.execute('SELECT salt,pw FROM users WHERE id=?', (uid,)).fetchone()
+            require(hmac.compare_digest(hashpw(txt(d, 'password', 128), user['salt']), user['pw']), 'Current password is incorrect', 401)
+            c.execute("UPDATE trips SET status='cancelled' WHERE uid=? AND status='open'", (uid,))
+            c.execute("UPDATE bookings SET status='cancelled' WHERE uid=? AND status IN ('pending','accepted')", (uid,))
+            c.execute("UPDATE bookings SET status='cancelled' WHERE status IN ('pending','accepted') AND trip IN (SELECT id FROM trips WHERE uid=?)", (uid,))
+            c.execute("UPDATE requests SET status='cancelled' WHERE uid=? AND status IN ('open','matched')", (uid,))
+            c.execute("UPDATE bookings SET name='Deleted user', phone='' WHERE uid=?", (uid,))
+            salt = secrets.token_hex(16)
+            c.execute("UPDATE users SET name='Deleted user', email=?, phone='', salt=?, pw=?, active=0 WHERE id=?", (f'deleted-{uid}@users.invalid', salt, hashpw(secrets.token_urlsafe(32), salt), uid))
+            c.execute('DELETE FROM sessions WHERE uid=?', (uid,))
+            return self.write(c, {'ok': True}, cookie=session_cookie('', 0))
+        if post and path == '/api/vehicle':
+            kind = txt(d, 'kind')
+            require(kind in KINDS, 'Invalid type', 400)
+            plate = txt(d, 'plate', 20).upper()
+            require(len(plate) >= 2, 'Invalid plate', 400)
+            require(not c.execute("SELECT id FROM vehicles WHERE uid=? AND plate=? AND status!='rejected'", (uid, plate)).fetchone(), 'This vehicle is already registered', 409)
+            c.execute('INSERT INTO vehicles(uid,make,plate,seats,kind,notes) VALUES(?,?,?,?,?,?)', (uid, txt(d, 'make'), plate, num(d, 'seats', 1, 22), kind, block(d, 'notes', 1000)))
+            return self.write(c, {'ok': True})
+        if not post and path == '/api/admin':
+            require(u['role'] == 'admin')
+            return self.reply({
+                'vehicles': rows(c, 'SELECT v.*,u.name,u.email FROM vehicles v JOIN users u ON u.id=v.uid ORDER BY v.id DESC'),
+                'audits': rows(c, 'SELECT a.action,a.target,a.created,u.email FROM audits a LEFT JOIN users u ON u.id=a.uid ORDER BY a.id DESC LIMIT 50'),
+                'support': rows(c, 'SELECT id,name,email,message,created,status FROM support ORDER BY id DESC LIMIT 50'),
+                'users': rows(c, 'SELECT id,name,email,phone,role,active FROM users ORDER BY id DESC'),
+                'counts': {
+                    'users': scalar(c, 'SELECT COUNT(*) FROM users WHERE active=1'),
+                    'trips': scalar(c, "SELECT COUNT(*) FROM trips WHERE status='open'"),
+                    'requests': scalar(c, "SELECT COUNT(*) FROM requests WHERE status='open'"),
+                    'bookings': scalar(c, "SELECT COUNT(*) FROM bookings WHERE status IN ('pending','accepted','boarded')")
+                }
+            })
+        if post and path == '/api/verify':
+            require(u['role'] == 'admin')
+            status = txt(d, 'status')
+            require(status in ('approved', 'rejected', 'suspended'), 'Invalid status', 400)
+            if status == 'approved':
+                expiry = txt(d, 'expiry', 10)
+                require(re.fullmatch(r'\d{4}-\d{2}-\d{2}', expiry) and datetime.date.fromisoformat(expiry) >= sast_now().date(), 'Valid expiry required', 400)
+            else:
+                expiry = str(d.get('expiry') or '')[:10]
+            vid = num(d, 'vehicle', 1, 2**31)
+            owner = c.execute('SELECT uid FROM vehicles WHERE id=?', (vid,)).fetchone()
+            require(owner, 'Vehicle not found', 404)
+            c.execute('UPDATE vehicles SET status=?,expiry=? WHERE id=?', (status, expiry, vid))
+            c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)', (uid, status, vid, now()))
+            notify_user(c, owner['uid'], f'Vehicle verification updated: {status}.', '#dashboard')
+            return self.write(c, {'ok': True})
+        if post and path == '/api/user-status':
+            require(u['role'] == 'admin')
+            action = txt(d, 'action')
+            require(action in ('suspend', 'restore'), 'Invalid action', 400)
+            target = c.execute('SELECT id,role FROM users WHERE id=?', (num(d, 'id', 1, 2**31),)).fetchone()
+            require(target, 'User not found', 404)
+            require(target['role'] != 'admin' and target['id'] != uid, 'That account cannot be changed here', 403)
+            c.execute('UPDATE users SET active=? WHERE id=?', (0 if action == 'suspend' else 1, target['id']))
+            c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)', (uid, action, target['id'], now()))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/support-close':
+            require(u['role'] == 'admin')
+            require(txt(d, 'action') == 'closed', 'Invalid action', 400)
+            sid = num(d, 'id', 1, 2**31)
+            require(c.execute('SELECT id FROM support WHERE id=?', (sid,)).fetchone(), 'Message not found', 404)
+            c.execute("UPDATE support SET status='closed' WHERE id=?", (sid,))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/trip':
+            vehicle = c.execute('SELECT * FROM vehicles WHERE id=? AND uid=?', (num(d, 'vehicle', 1, 2**31), uid)).fetchone()
+            dep = departure(d)
+            require(vehicle and vehicle['status'] == 'approved' and vehicle['expiry'] and vehicle['expiry'] >= dep[:10], 'Approved vehicle with current verification required')
+            origin, dest = txt(d, 'origin'), txt(d, 'destination')
+            seats = num(d, 'seats', 1, vehicle['seats'])
+            require(not c.execute("SELECT id FROM trips WHERE uid=? AND lower(origin)=lower(?) AND lower(destination)=lower(?) AND departure=? AND status='open'", (uid, origin, dest, dep)).fetchone(), 'You already listed this trip', 409)
+            req_id = None
+            if d.get('request') not in (None, ''):
+                req_id = num(d, 'request', 1, 2**31)
+                req = c.execute("SELECT * FROM requests WHERE id=? AND status='open'", (req_id,)).fetchone()
+                require(req, 'Request unavailable', 409)
+                require(req['uid'] != uid, 'Cannot answer your own request', 400)
+                require(req['origin'].casefold() == origin.casefold() and req['destination'].casefold() == dest.casefold(), 'Use the same towns as the request', 400)
+            cur = c.execute('INSERT INTO trips(uid,vehicle,origin,destination,departure,seats,price,notes,request_id) VALUES(?,?,?,?,?,?,?,?,?)', (uid, vehicle['id'], origin, dest, dep, seats, num(d, 'price', 0, 10000000), block(d, 'notes', 1000, required=False), req_id))
+            if req_id:
+                c.execute("UPDATE requests SET status='matched', trip=? WHERE id=?", (cur.lastrowid, req_id))
+                req = c.execute('SELECT uid FROM requests WHERE id=?', (req_id,)).fetchone()
+                notify_user(c, req['uid'], 'A driver published a trip for your lift request.', f"#trip/{cur.lastrowid}")
+            return self.write(c, {'ok': True})
+        if post and path == '/api/booking-action':
+            c.execute('BEGIN IMMEDIATE')
+            b = load_booking(c, num(d, 'id', 1, 2**31))
+            require(b, 'Booking not found', 404)
+            apply_booking_action(c, b, txt(d, 'action'), uid)
+            return self.write(c, {'ok': True})
+        if post and path == '/api/request-action':
+            action = txt(d, 'action')
+            require(action == 'cancelled', 'Invalid action', 400)
+            req = c.execute('SELECT * FROM requests WHERE id=? AND uid=?', (num(d, 'id', 1, 2**31), uid)).fetchone()
+            require(req, 'Request not found', 404)
+            require(req['status'] in ('open', 'matched'), 'Invalid transition', 409)
+            c.execute("UPDATE requests SET status='cancelled' WHERE id=?", (req['id'],))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/payment':
+            method = txt(d, 'method')
+            require(method in METHODS, 'Invalid method', 400)
+            b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.id=?', (num(d, 'id', 1, 2**31),)).fetchone()
+            require(b and b['owner'] == uid and b['status'] in ('accepted', 'boarded', 'completed'), 'Booking not found', 404)
+            require(method != 'Free' or b['total'] == 0, 'Nonzero fare', 400)
+            c.execute("UPDATE bookings SET payment='recorded', method=? WHERE id=?", (method, b['id']))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/expense':
+            tid = num(d, 'trip', 1, 2**31)
+            require(c.execute('SELECT id FROM trips WHERE id=? AND uid=?', (tid, uid)).fetchone(), 'Trip not found', 404)
+            category = txt(d, 'category')
+            require(category in EXPENSES, 'Invalid category', 400)
+            c.execute('INSERT INTO expenses(uid,trip,category,amount,created) VALUES(?,?,?,?,?)', (uid, tid, category, num(d, 'amount', 1, 100000000), now()))
+            return self.write(c, {'ok': True})
+        if post and path == '/api/message':
+            limit('msg:' + str(uid), 40, 600)
+            body = block(d, 'body', 1000)
+            b = load_booking(c, num(d, 'booking', 1, 2**31))
+            require(b and (b['passenger'] == uid or b['owner'] == uid), 'Booking not found', 404)
+            c.execute('INSERT INTO messages(booking,uid,name,body,created) VALUES(?,?,?,?,?)', (b['id'], uid, u['name'], body, now()))
+            target = b['passenger'] if uid == b['owner'] else b['owner']
+            notify_user(c, target, f"New message from {u['name']}.", f"#booking/{b['id']}")
+            return self.write(c, {'ok': True})
+        if post and path == '/api/cancel-trip':
+            tid = num(d, 'id', 1, 2**31)
+            t = c.execute('SELECT id,status,request_id FROM trips WHERE id=? AND uid=?', (tid, uid)).fetchone()
+            require(t, 'Trip not found', 404)
+            require(t['status'] == 'open', 'Trip is not open', 409)
+            require(not c.execute("SELECT id FROM bookings WHERE trip=? AND status IN ('boarded','completed')", (tid,)).fetchone(), 'This trip already has boarded or completed passengers. Complete it instead.', 409)
+            people = rows(c, "SELECT id,uid FROM bookings WHERE trip=? AND status IN ('pending','accepted')", (tid,))
+            c.execute("UPDATE trips SET status='cancelled' WHERE id=?", (tid,))
+            c.execute("UPDATE bookings SET status='cancelled' WHERE trip=? AND status IN ('pending','accepted')", (tid,))
+            if t['request_id']:
+                c.execute("UPDATE requests SET status='open', trip=NULL WHERE id=? AND status='matched'", (t['request_id'],))
+            for person in people:
+                notify_user(c, person['uid'], 'A trip you booked was cancelled.', f"#booking/{person['id']}")
+            return self.write(c, {'ok': True})
+        if post and path == '/api/complete-trip':
+            tid = num(d, 'id', 1, 2**31)
+            c.execute('BEGIN IMMEDIATE')
+            require(c.execute("SELECT id FROM trips WHERE id=? AND uid=? AND status='open'", (tid, uid)).fetchone(), 'Trip not found', 404)
+            c.execute("UPDATE trips SET status='completed' WHERE id=?", (tid,))
+            c.execute("UPDATE bookings SET status='completed' WHERE trip=? AND status='boarded'", (tid,))
+            c.execute("UPDATE bookings SET status='cancelled' WHERE trip=? AND status IN ('pending','accepted')", (tid,))
+            return self.write(c, {'ok': True})
+        self.reply({'error': 'Not found'}, 404)
+
+    def handle_request(self):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if not path.startswith('/api/'):
+            if self.command != 'GET':
+                return self.reply({'error': 'Method not allowed'}, 405)
+            return self.serve_static(path)
+        try:
+            post = self.command == 'POST'
+            d = self.read_json() if post else {}
+            query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
+            with db() as c:
+                raw = ''
+                for part in (self.headers.get('Cookie') or '').split(';'):
+                    part = part.strip()
+                    if part.startswith('sid='):
+                        raw = part[4:]
+                        break
+                hashed = hashlib.sha256(raw.encode()).hexdigest() if raw else ''
+                u = c.execute('SELECT users.id,name,email,phone,role,active FROM sessions JOIN users ON users.id=sessions.uid WHERE token=? AND expires>?', (hashed, now())).fetchone() if raw else None
+                disabled = False
+                if u and u['active'] == 0:
+                    c.execute('DELETE FROM sessions WHERE token=?', (hashed,))
+                    c.commit()
+                    u = None
+                    disabled = True
+                uid = u['id'] if u else None
+                self.dispatch(c, path, post, query, d, u, uid, hashed, disabled, self.client_ip())
+        except ValueError as e:
+            arg = e.args[0] if e.args else ''
+            status, msg = arg if isinstance(arg, tuple) and len(arg) == 2 else (400, 'Invalid request')
+            self.reply({'error': str(msg)}, int(status))
+        except sqlite3.IntegrityError:
+            self.reply({'error': 'Duplicate or invalid record'}, 409)
+        except Exception as e:
+            print(type(e).__name__, path, flush=True)
+            self.reply({'error': 'Server error'}, 500)
+
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def do_PUT(self):
+        self.reply({'error': 'Method not allowed'}, 405)
+
+    def do_PATCH(self):
+        self.reply({'error': 'Method not allowed'}, 405)
+
+    def do_DELETE(self):
+        self.reply({'error': 'Method not allowed'}, 405)
+
+    def log_message(self, fmt, *args):
+        print('%s - %s' % (self.address_string(), fmt % args), flush=True)
+
+if __name__ == '__main__':
+    init()
+    port = int(os.getenv('PORT', '8000'))
+    httpd = Server(('0.0.0.0', port), Handler)
+    print(f'RideLink listening on http://127.0.0.1:{port}', flush=True)
+    httpd.serve_forever()

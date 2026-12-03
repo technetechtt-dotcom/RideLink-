@@ -2,7 +2,7 @@ import sqlite3, unittest, tempfile, subprocess, os, time, json, urllib.request, 
 from pathlib import Path
 class Smoke(unittest.TestCase):
  def test_flow(self):
-  with tempfile.TemporaryDirectory() as tmp:
+  with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
    port='18765'; env={**os.environ,'PORT':port,'DB_PATH':tmp+'/test.db','ADMIN_EMAIL':'admin@example.com','ADMIN_PASSWORD':'test-admin-password'}; p=subprocess.Popen([sys.executable,'server.py'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=Path(__file__).parent)
    try:
     base='http://127.0.0.1:'+port+'/api/'

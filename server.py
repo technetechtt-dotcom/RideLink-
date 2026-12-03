@@ -3,6 +3,7 @@ from security import guest_digest, guest_expiry
 from journey_security import boarding_code, verify_totp
 from safety import CATEGORIES, OPTIONAL, eligible, blocked, strict
 from database import postgres, migrate, pg_rate_limit
+import marketplace
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
@@ -21,6 +22,24 @@ _hits = {}
 _hit_lock = threading.Lock()
 
 
+def lock_trip(c, trip_id):
+    if os.getenv('DATABASE_URL') and trip_id:
+        c.execute('SELECT pg_advisory_xact_lock(?)', (810000000 + int(trip_id),))
+
+class SqliteDB:
+    def __init__(self, conn):
+        self.conn = conn
+    def __enter__(self):
+        return self.conn
+    def __exit__(self, typ, value, traceback):
+        try:
+            if typ is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+
 def db():
     if os.getenv('DATABASE_URL'):
         return postgres()
@@ -30,7 +49,7 @@ def db():
     c.execute('PRAGMA busy_timeout=5000')
     c.execute('PRAGMA journal_mode=WAL')
     c.execute('PRAGMA synchronous=NORMAL')
-    return c
+    return SqliteDB(c)
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -90,6 +109,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
         c.execute('DELETE FROM sessions WHERE expires<=?', (now(),))
         c.execute("CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
         c.execute('INSERT OR IGNORE INTO schema_versions VALUES(1,?)', (now(),))
+        marketplace.ensure(c, ensure_column)
+        marketplace.retain(c)
         cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=90)).isoformat()
         c.execute('DELETE FROM notifications WHERE created<?', (cutoff,))
         email = os.getenv('ADMIN_EMAIL')
@@ -144,6 +165,10 @@ def notify_user(c, uid, body, href):
     if not str(href).startswith('#'):
         href = '#inbox'
     c.execute('INSERT INTO notifications(uid,body,href,created,seen) VALUES(?,?,?,?,0)', (uid, body[:300], href, now()))
+    try:
+        marketplace.fanout(c, uid, body)
+    except Exception:
+        pass
 
 def limit(key, count, window):
     if os.getenv('DATABASE_URL'):
@@ -167,9 +192,9 @@ def qint(query, name):
     require(raw.isdigit() and 1 <= int(raw) <= 2**31, 'Invalid ' + name, 400)
     return int(raw)
 
-def message_rows(c, bid, uid, guest=False):
+def message_rows(c, bid, uid, guest=False, since=0):
     out = []
-    for m in rows(c, 'SELECT id,name,body,created,uid FROM messages WHERE booking=? ORDER BY id', (bid,)):
+    for m in rows(c, 'SELECT id,name,body,created,uid FROM messages WHERE booking=? AND id>? ORDER BY id', (bid, since)):
         m['mine'] = (m['uid'] is None) if guest else m['uid'] == uid
         del m['uid']
         out.append(m)
@@ -193,8 +218,15 @@ def public_trips(c, query):
         args.append('%' + dest + '%')
     if date:
         require(re.fullmatch(r'\d{4}-\d{2}-\d{2}', date) is not None, 'Invalid date', 400)
-        q += ' AND t.departure LIKE ?'
-        args.append(date + '%')
+        if str(query.get('flex', '')) == '1':
+            day = datetime.date.fromisoformat(date)
+            q += ' AND substr(t.departure,1,10)>=? AND substr(t.departure,1,10)<?'
+            args.append((day - datetime.timedelta(days=1)).isoformat())
+            args.append((day + datetime.timedelta(days=2)).isoformat())
+        else:
+            q += ' AND t.departure LIKE ?'
+            args.append(date + '%')
+    q += " AND COALESCE(t.region,'National') NOT IN (SELECT code FROM regions WHERE enabled=0)"
     if kind and kind != 'All':
         require(kind in KINDS, 'Invalid kind', 400)
         q += ' AND v.kind=?'
@@ -203,17 +235,20 @@ def public_trips(c, query):
     return [t for t in rows(c, q, args) if eligible(c, t['vehicle'], t['departure'][:10])]
 
 def trip_detail(c, tid, uid):
-    t = c.execute('''SELECT t.id,t.uid,t.origin,t.destination,t.departure,t.seats,t.price,t.notes,t.status,
-      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,u.active AS driver_active,t.vehicle,
+    t = c.execute('''SELECT t.id,t.uid,t.origin,t.destination,t.departure,t.seats,t.price,t.notes,t.status,t.vehicle,
+      t.pickup,t.dropoff,t.place_verified,t.region,t.pickup_lat,t.pickup_lng,t.drop_lat,t.drop_lng,
+      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,u.active AS driver_active,
       max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
       FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?''', (tid,)).fetchone()
     require(t, 'Trip not found', 404)
     live = eligible(c, t['vehicle'], t['departure'][:10]) and t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
-    require(live or uid == t['uid'], 'Trip not found', 404)
+    passenger = bool(uid and c.execute("SELECT id FROM bookings WHERE trip=? AND uid=? AND status IN ('pending','accepted','boarded','completed')", (tid, uid)).fetchone())
+    require(live or uid == t['uid'] or passenger, 'Trip not found', 404)
     return {
         'id': t['id'], 'uid': t['uid'], 'origin': t['origin'], 'destination': t['destination'], 'departure': t['departure'],
         'seats': t['seats'], 'price': t['price'], 'notes': t['notes'] or '', 'status': t['status'], 'make': t['make'],
-        'kind': t['kind'], 'driver': t['driver'], 'available': t['available'], 'bookable': bool(live and t['available'] > 0 and uid != t['uid'])
+        'kind': t['kind'], 'driver': t['driver'], 'available': t['available'], 'bookable': bool(live and t['available'] > 0 and uid != t['uid']),
+        'pickup': t['pickup'] or '', 'dropoff': t['dropoff'] or '', 'place_verified': t['place_verified'] or 0, 'region': t['region'] or 'National'
     }
 
 def load_booking(c, bid):
@@ -249,9 +284,11 @@ def apply_booking_action(c, b, action, actor, pin=''):
         used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (b['trip'],))
         require(b['driver_active'] == 1 and b['departure'] > sast_stamp() and b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
     if action == 'accepted':
-        c.execute('UPDATE bookings SET status=?,boarding_nonce=? WHERE id=?', (action,secrets.token_hex(32),b['id']))
+        c.execute('UPDATE bookings SET status=?,boarding_nonce=? WHERE id=?', (action, secrets.token_hex(32), b['id']))
     else:
         c.execute('UPDATE bookings SET status=? WHERE id=?', (action, b['id']))
+    if action == 'cancelled' and b['status'] == 'accepted':
+        marketplace.after_seat_freed(c, b['trip'])
     if actor != b['passenger']:
         notify_user(c, b['passenger'], f'Your booking was {action}.', f"#booking/{b['id']}")
     if actor != b['owner']:
@@ -264,6 +301,7 @@ def create_booking(c, d, u, uid):
     require(phone, 'Add a phone number before booking', 400)
     seats = num(d, 'seats', 1, 22)
     tid = num(d, 'trip', 1, 2**31)
+    lock_trip(c, tid)
     t = c.execute("SELECT t.*,v.status AS verification,v.expiry,u.active AS driver_active FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?", (tid,)).fetchone()
     require(t and t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp(), 'Trip unavailable', 409)
     require(t['uid'] != uid, 'Cannot book your own trip', 400)
@@ -304,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Permissions-Policy', 'geolocation=(), camera=(), microphone=()')
+        self.send_header('Permissions-Policy', 'geolocation=(self), camera=(), microphone=()')
         self.send_header('Content-Security-Policy', CSP)
         if os.getenv('SECURE_COOKIE') == '1':
             self.send_header('Strict-Transport-Security', 'max-age=31536000')
@@ -318,6 +356,22 @@ class Handler(BaseHTTPRequestHandler):
         self.headers_common('application/json; charset=utf-8', len(body), 'no-store')
         if cookie:
             self.send_header('Set-Cookie', cookie)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def reply_raw(self, body, status=200, mime='application/octet-stream', extra=None):
+        if getattr(self, '_sent', False):
+            return
+        self._sent = True
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(status)
+        self.headers_common(mime, len(body), 'no-store')
+        for name, value in extra or []:
+            self.send_header(name, value)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -364,7 +418,7 @@ class Handler(BaseHTTPRequestHandler):
                 return fwd[:64]
         return self.client_address[0]
 
-    def read_json(self):
+    def read_json(self, limit=65536):
         origin = self.headers.get('Origin')
         require(not origin or urlparse(origin).netloc == (self.headers.get('Host') or ''), 'Invalid origin', 403)
         require(self.headers.get('Content-Type', '').split(';')[0] == 'application/json', 'JSON required', 415)
@@ -372,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get('Content-Length', '0'))
         except ValueError:
             raise ValueError((400, 'Invalid request size'))
-        require(0 < size <= 65536, 'Invalid request size', 400)
+        require(0 < size <= limit, 'Invalid request size', 400)
         try:
             d = json.loads(self.rfile.read(size))
         except json.JSONDecodeError:
@@ -386,6 +440,8 @@ class Handler(BaseHTTPRequestHandler):
         self.write(c, {'ok': True}, cookie=session_cookie(token, 604800))
 
     def dispatch(self, c, path, post, query, d, u, uid, hashed, disabled, ip):
+        if marketplace.route(self, c, path, post, query, d, u, uid, ip):
+            return
         if post and path in ('/api/register', '/api/login'):
             limit(('reg:' if path.endswith('register') else 'login:') + ip, 8 if path.endswith('register') else 30, 600)
             email = txt(d, 'email').lower()
@@ -396,6 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                 salt = secrets.token_hex(16)
                 c.execute('INSERT INTO users(name,email,phone,salt,pw) VALUES(?,?,?,?,?)', (txt(d, 'name'), email, txt(d, 'phone', 30), salt, hashpw(pw, salt)))
             user = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+            if path.endswith('register'):
+                marketplace.after_register(c, user, d.get('referral') if isinstance(d.get('referral'), str) else '')
             if user:
                 ok = hmac.compare_digest(hashpw(pw, user['salt']), user['pw'])
             else:
@@ -403,6 +461,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok = False
             require(ok, 'Invalid credentials', 401)
             require(user['active'] != 0, 'Account disabled', 403)
+            if marketplace.mfa_required(c, user):
+                return self.write(c, {'mfa': True, 'ticket': marketplace.begin_mfa(c, user['id'])})
             if user['role']=='admin' and (strict() or os.getenv('ADMIN_TOTP_SECRET')):
                 require(verify_totp(os.getenv('ADMIN_TOTP_SECRET',''),str(d.get('otp',''))), 'Administrator authentication code required or invalid', 403)
             return self.issue_session(c, user)
@@ -417,10 +477,9 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path == '/api/me':
             if not u:
                 return self.reply(None)
-            return self.reply({'id': u['id'], 'name': u['name'], 'email': u['email'], 'phone': u['phone'], 'role': u['role'], 'unseen': scalar(c, 'SELECT COUNT(*) FROM notifications WHERE uid=? AND seen=0', (uid,))})
+            return self.reply({'id': u['id'], 'name': u['name'], 'email': u['email'], 'phone': u['phone'], 'role': u['role'], 'unseen': scalar(c, 'SELECT COUNT(*) FROM notifications WHERE uid=? AND seen=0', (uid,)), **marketplace.profile(c, uid)})
         if not post and path == '/api/health':
-            c.execute('SELECT 1').fetchone()
-            return self.reply({'status': 'ok'})
+            return self.reply(marketplace.health(c))
         if not post and path == '/api/trips':
             return self.reply(public_trips(c, query))
         if not post and path == '/api/trip':
@@ -474,7 +533,10 @@ class Handler(BaseHTTPRequestHandler):
             b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=? AND b.secret_expires>?', (secret, now())).fetchone()
             if b:
                 require(b['status'] in ('pending', 'accepted'), 'Invalid transition', 409)
+                lock_trip(c, b['trip'])
                 c.execute("UPDATE bookings SET status='cancelled' WHERE id=?", (b['id'],))
+                if b['status'] == 'accepted':
+                    marketplace.after_seat_freed(c, b['trip'])
                 notify_user(c, b['owner'], f"{b['name']} cancelled a booking.", f"#booking/{b['id']}")
                 return self.write(c, {'ok': True})
             r = c.execute('SELECT * FROM requests WHERE secret=? AND secret_expires>?', (secret, now())).fetchone()
@@ -587,7 +649,8 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path == '/api/messages':
             b = load_booking(c, qint(query, 'booking'))
             require(b and (b['passenger'] == uid or b['owner'] == uid), 'Booking not found', 404)
-            return self.reply(message_rows(c, b['id'], uid))
+            since = int(query['since']) if str(query.get('since', '')).isdigit() else 0
+            return self.reply(message_rows(c, b['id'], uid, since=since))
         if not post and path == '/api/notifications':
             return self.reply(rows(c, 'SELECT id,body,href,created,seen FROM notifications WHERE uid=? ORDER BY id DESC LIMIT 50', (uid,)))
         if post and path == '/api/notifications/read':
@@ -634,6 +697,8 @@ class Handler(BaseHTTPRequestHandler):
             require(kind in KINDS, 'Invalid type', 400)
             plate = txt(d, 'plate', 20).upper()
             require(len(plate) >= 2, 'Invalid plate', 400)
+            if os.getenv('DATABASE_URL'):
+                c.execute('SELECT pg_advisory_xact_lock(?)', (int(hashlib.sha256(plate.encode()).hexdigest()[:8], 16),))
             require(not c.execute("SELECT id FROM vehicles WHERE replace(upper(plate),' ','')=replace(upper(?),' ','') AND status!='rejected'", (plate,)).fetchone(), 'This vehicle is already registered', 409)
             c.execute('INSERT INTO vehicles(uid,make,plate,seats,kind,notes) VALUES(?,?,?,?,?,?)', (uid, txt(d, 'make'), plate, num(d, 'seats', 1, 22), kind, block(d, 'notes', 1000)))
             return self.write(c, {'ok': True})
@@ -692,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.write(c, {'ok': True})
         if post and path == '/api/trip':
             c.execute('BEGIN IMMEDIATE')
+            marketplace.assert_driver(c, uid)
             vehicle = c.execute('SELECT * FROM vehicles WHERE id=? AND uid=?', (num(d, 'vehicle', 1, 2**31), uid)).fetchone()
             dep = departure(d)
             require(vehicle and vehicle['status'] == 'approved' and vehicle['expiry'] and vehicle['expiry'] >= dep[:10], 'Approved vehicle with current verification required')
@@ -711,6 +777,7 @@ class Handler(BaseHTTPRequestHandler):
                 require(seats >= req['seats'] and num(d, 'price', 0, 10000000) <= req['budget'], 'Offer must meet requested seats and budget', 400)
                 require(req['origin'].casefold() == origin.casefold() and req['destination'].casefold() == dest.casefold(), 'Use the same towns as the request', 400)
             cur = c.execute('INSERT INTO trips(uid,vehicle,origin,destination,departure,seats,price,notes,request_id) VALUES(?,?,?,?,?,?,?,?,?)', (uid, vehicle['id'], origin, dest, dep, seats, num(d, 'price', 0, 10000000), block(d, 'notes', 1000, required=False), req_id))
+            marketplace.save_trip_extra(c, cur.lastrowid, d)
             for watcher in rows(c,'SELECT sr.uid FROM saved_routes sr JOIN users u ON u.id=sr.uid WHERE sr.origin=? AND sr.destination=? AND sr.uid<>? AND u.active=1',(origin.casefold(),dest.casefold(),uid)):
                 if not blocked(c,watcher['uid'],uid):
                     c.execute('INSERT OR IGNORE INTO route_alerts VALUES(?,?)',(watcher['uid'],cur.lastrowid))
@@ -726,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
             require(b, 'Booking not found', 404)
             if d.get('action') == 'boarded':
                 limit('boarding:'+str(uid), 15, 600)
+            lock_trip(c, b['trip'])
             apply_booking_action(c, b, txt(d, 'action'), uid, d.get('pin',''))
             return self.write(c, {'ok': True})
         if post and path == '/api/request-action':
@@ -742,6 +810,7 @@ class Handler(BaseHTTPRequestHandler):
             require(method in METHODS, 'Invalid method', 400)
             b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.id=?', (num(d, 'id', 1, 2**31),)).fetchone()
             require(b and b['owner'] == uid and b['status'] in ('accepted', 'boarded', 'completed'), 'Booking not found', 404)
+            lock_trip(c, b['trip'])
             require(method != 'Free' or b['total'] == 0, 'Nonzero fare', 400)
             require(b['payment'] != 'recorded' or b['method'] == method, 'Payment already recorded; contact support for corrections', 409)
             if b['payment'] != 'recorded':
@@ -768,6 +837,7 @@ class Handler(BaseHTTPRequestHandler):
         if post and path == '/api/cancel-trip':
             c.execute('BEGIN IMMEDIATE')
             tid = num(d, 'id', 1, 2**31)
+            lock_trip(c, tid)
             t = c.execute('SELECT id,status,request_id FROM trips WHERE id=? AND uid=?', (tid, uid)).fetchone()
             require(t, 'Trip not found', 404)
             require(t['status'] == 'open', 'Trip is not open', 409)
@@ -783,7 +853,8 @@ class Handler(BaseHTTPRequestHandler):
         if post and path == '/api/complete-trip':
             tid = num(d, 'id', 1, 2**31)
             c.execute('BEGIN IMMEDIATE')
-            require(c.execute("SELECT id FROM trips WHERE id=? AND uid=? AND status='open'", (tid, uid)).fetchone(), 'Trip not found', 404)
+            lock_trip(c, tid)
+            require(c.execute("SELECT id FROM trips WHERE id=? AND uid=? AND status IN ('open','enroute')", (tid, uid)).fetchone(), 'Trip not found', 404)
             require(c.execute('SELECT departure FROM trips WHERE id=?', (tid,)).fetchone()['departure'] <= sast_stamp(), 'Cannot complete before departure', 409)
             c.execute("UPDATE requests SET status='fulfilled' WHERE trip=? AND status='matched'", (tid,))
             c.execute("UPDATE trips SET status='completed' WHERE id=?", (tid,))
@@ -801,11 +872,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_static(path)
         try:
             post = self.command == 'POST'
-            d = self.read_json() if post else {}
+            d = self.read_json(2000000 if path == '/api/documents' else 65536) if post else {}
             query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
             with db() as c:
-                if post and os.getenv('DATABASE_URL'):
-                    c.execute('SELECT pg_advisory_xact_lock(73192301)')
+                if path.startswith('/api/'):
+                    marketplace.bump('requests')
                 raw = ''
                 for part in (self.headers.get('Cookie') or '').split(';'):
                     part = part.strip()
@@ -829,6 +900,8 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.IntegrityError:
             self.reply({'error': 'Duplicate or invalid record'}, 409)
         except Exception as e:
+            marketplace.bump('errors')
+            marketplace.alert('%s %s' % (type(e).__name__, path))
             print(type(e).__name__, path, flush=True)
             self.reply({'error': 'Server error'}, 500)
 

@@ -14,9 +14,11 @@ jobs:
         with:
           node-version: '22'
       - run: python -m unittest -v test_smoke
+      - run: python -m unittest -v test_platform
       - run: python -m unittest -v test_wsgi
-      - run: python -m compileall -q server.py security.py wsgi.py scripts
+      - run: python -m compileall -q server.py security.py marketplace.py database.py wsgi.py scripts
       - run: node --check public/app.js
+      - run: node --check public/marketplace.js
       - run: node --check public/sw.js
 
   postgres:

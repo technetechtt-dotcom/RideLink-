@@ -153,7 +153,7 @@ def public_trips(c, query):
     q = """SELECT t.*,v.make,v.kind,u.name AS driver,
       max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
       FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid
-      WHERE t.status='open' AND v.status='approved' AND v.expiry>=substr(t.departure,1,10) AND t.departure>?"""
+      WHERE u.active=1 AND t.status='open' AND v.status='approved' AND v.expiry>=substr(t.departure,1,10) AND t.departure>?"""
     args = [sast_stamp()]
     origin = str(query.get('from', '')).strip().lower().replace('%', '').replace('_', '')
     dest = str(query.get('to', '')).strip().lower().replace('%', '').replace('_', '')
@@ -178,11 +178,11 @@ def public_trips(c, query):
 
 def trip_detail(c, tid, uid):
     t = c.execute('''SELECT t.id,t.uid,t.origin,t.destination,t.departure,t.seats,t.price,t.notes,t.status,
-      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,
+      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,u.active AS driver_active,
       max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
       FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?''', (tid,)).fetchone()
     require(t, 'Trip not found', 404)
-    live = t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
+    live = t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
     require(live or uid == t['uid'], 'Trip not found', 404)
     return {
         'id': t['id'], 'uid': t['uid'], 'origin': t['origin'], 'destination': t['destination'], 'departure': t['departure'],
@@ -192,7 +192,7 @@ def trip_detail(c, tid, uid):
 
 def load_booking(c, bid):
     return c.execute('''SELECT b.id,b.trip,b.uid AS passenger,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,b.created,
-      t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,v.status AS verification,v.expiry
+      t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,v.status AS verification,v.expiry,(SELECT active FROM users WHERE id=t.uid) AS driver_active
       FROM bookings b JOIN trips t ON t.id=b.trip JOIN vehicles v ON v.id=t.vehicle WHERE b.id=?''', (bid,)).fetchone()
 
 def booking_view(c, b, uid):
@@ -215,7 +215,7 @@ def apply_booking_action(c, b, action, actor):
         require(b['owner'] == actor or (action == 'cancelled' and b['passenger'] == actor), 'Not authorised', 403)
     if action == 'accepted':
         used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (b['trip'],))
-        require(b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
+        require(b['driver_active'] == 1 and b['departure'] > sast_stamp() and b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
     c.execute('UPDATE bookings SET status=? WHERE id=?', (action, b['id']))
     if actor != b['passenger']:
         notify_user(c, b['passenger'], f'Your booking was {action}.', f"#booking/{b['id']}")
@@ -229,8 +229,8 @@ def create_booking(c, d, u, uid):
     require(phone, 'Add a phone number before booking', 400)
     seats = num(d, 'seats', 1, 22)
     tid = num(d, 'trip', 1, 2**31)
-    t = c.execute("SELECT t.*,v.status AS verification,v.expiry FROM trips t JOIN vehicles v ON v.id=t.vehicle WHERE t.id=?", (tid,)).fetchone()
-    require(t and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp(), 'Trip unavailable', 409)
+    t = c.execute("SELECT t.*,v.status AS verification,v.expiry,u.active AS driver_active FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?", (tid,)).fetchone()
+    require(t and t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp(), 'Trip unavailable', 409)
     require(t['uid'] != uid, 'Cannot book your own trip', 400)
     if uid:
         require(not c.execute("SELECT id FROM bookings WHERE trip=? AND uid=? AND status IN ('pending','accepted','boarded')", (tid, uid)).fetchone(), 'You already have an active booking on this trip', 409)
@@ -379,17 +379,22 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path == '/api/trip':
             return self.reply(trip_detail(c, qint(query, 'id'), uid))
         if not post and path == '/api/requests':
-            return self.reply(rows(c, "SELECT id,origin,destination,departure,seats,budget FROM requests WHERE status='open' ORDER BY departure"))
+            return self.reply(rows(c, "SELECT id,origin,destination,departure,seats,budget FROM requests WHERE status='open' AND departure>? ORDER BY departure", (sast_stamp(),)))
         if post and path == '/api/book':
+            require(not disabled, 'Account disabled', 403)
+            limit('book:' + ip, 20, 600)
             result = create_booking(c, d, u, uid)
             return self.write(c, result)
         if post and path == '/api/request':
+            require(not disabled, 'Account disabled', 403)
+            limit('request:' + ip, 12, 600)
             name = u['name'] if u else txt(d, 'name')
             phone = u['phone'] if u else txt(d, 'phone', 30)
             secret = secrets.token_urlsafe(24)
             cur = c.execute('INSERT INTO requests(uid,name,phone,origin,destination,departure,seats,budget,secret) VALUES(?,?,?,?,?,?,?,?,?)', (uid, name, phone, txt(d, 'origin'), txt(d, 'destination'), departure(d), num(d, 'seats', 1, 22), num(d, 'budget', 0, 10000000), secret))
             return self.write(c, {'reference': cur.lastrowid, 'secret': secret, 'type': 'request'})
         if post and path == '/api/guest':
+            limit('guest:' + ip, 60, 600)
             secret = txt(d, 'secret', 200)
             b = c.execute('''SELECT b.id,b.status,b.seats,b.total,b.payment,t.origin,t.destination,t.departure,u.name AS driver,u.phone AS driver_phone
               FROM bookings b JOIN trips t ON t.id=b.trip JOIN users u ON u.id=t.uid WHERE b.secret=?''', (secret,)).fetchone()
@@ -406,6 +411,8 @@ class Handler(BaseHTTPRequestHandler):
             data['cancellable'] = r['status'] in ('open', 'matched')
             return self.reply(data)
         if post and path == '/api/guest-action':
+            limit('guest-action:' + ip, 30, 600)
+            c.execute('BEGIN IMMEDIATE')
             secret = txt(d, 'secret', 200)
             require(txt(d, 'action') == 'cancelled', 'Invalid action', 400)
             b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?', (secret,)).fetchone()
@@ -493,11 +500,12 @@ class Handler(BaseHTTPRequestHandler):
             c.execute('DELETE FROM sessions WHERE uid=?', (uid,))
             return self.write(c, {'ok': True}, cookie=session_cookie('', 0))
         if post and path == '/api/vehicle':
+            c.execute('BEGIN IMMEDIATE')
             kind = txt(d, 'kind')
             require(kind in KINDS, 'Invalid type', 400)
             plate = txt(d, 'plate', 20).upper()
             require(len(plate) >= 2, 'Invalid plate', 400)
-            require(not c.execute("SELECT id FROM vehicles WHERE uid=? AND plate=? AND status!='rejected'", (uid, plate)).fetchone(), 'This vehicle is already registered', 409)
+            require(not c.execute("SELECT id FROM vehicles WHERE replace(upper(plate),' ','')=replace(upper(?),' ','') AND status!='rejected'", (plate,)).fetchone(), 'This vehicle is already registered', 409)
             c.execute('INSERT INTO vehicles(uid,make,plate,seats,kind,notes) VALUES(?,?,?,?,?,?)', (uid, txt(d, 'make'), plate, num(d, 'seats', 1, 22), kind, block(d, 'notes', 1000)))
             return self.write(c, {'ok': True})
         if not post and path == '/api/admin':
@@ -538,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             require(target, 'User not found', 404)
             require(target['role'] != 'admin' and target['id'] != uid, 'That account cannot be changed here', 403)
             c.execute('UPDATE users SET active=? WHERE id=?', (0 if action == 'suspend' else 1, target['id']))
+            if action == 'suspend':
+                c.execute('DELETE FROM sessions WHERE uid=?', (target['id'],))
             c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)', (uid, action, target['id'], now()))
             return self.write(c, {'ok': True})
         if post and path == '/api/support-close':
@@ -548,11 +558,13 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE support SET status='closed' WHERE id=?", (sid,))
             return self.write(c, {'ok': True})
         if post and path == '/api/trip':
+            c.execute('BEGIN IMMEDIATE')
             vehicle = c.execute('SELECT * FROM vehicles WHERE id=? AND uid=?', (num(d, 'vehicle', 1, 2**31), uid)).fetchone()
             dep = departure(d)
             require(vehicle and vehicle['status'] == 'approved' and vehicle['expiry'] and vehicle['expiry'] >= dep[:10], 'Approved vehicle with current verification required')
             origin, dest = txt(d, 'origin'), txt(d, 'destination')
             seats = num(d, 'seats', 1, vehicle['seats'])
+            require(not c.execute("SELECT id FROM trips WHERE vehicle=? AND status='open' AND departure=?", (vehicle['id'], dep)).fetchone(), 'Vehicle already scheduled at this departure', 409)
             require(not c.execute("SELECT id FROM trips WHERE uid=? AND lower(origin)=lower(?) AND lower(destination)=lower(?) AND departure=? AND status='open'", (uid, origin, dest, dep)).fetchone(), 'You already listed this trip', 409)
             req_id = None
             if d.get('request') not in (None, ''):
@@ -560,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 req = c.execute("SELECT * FROM requests WHERE id=? AND status='open'", (req_id,)).fetchone()
                 require(req, 'Request unavailable', 409)
                 require(req['uid'] != uid, 'Cannot answer your own request', 400)
+                require(req['departure'] > sast_stamp() and abs((datetime.datetime.fromisoformat(dep)-datetime.datetime.fromisoformat(req['departure'])).total_seconds()) <= 7200, 'Departure must be within two hours of the requested time', 400)
+                require(seats >= req['seats'] and num(d, 'price', 0, 10000000) <= req['budget'], 'Offer must meet requested seats and budget', 400)
                 require(req['origin'].casefold() == origin.casefold() and req['destination'].casefold() == dest.casefold(), 'Use the same towns as the request', 400)
             cur = c.execute('INSERT INTO trips(uid,vehicle,origin,destination,departure,seats,price,notes,request_id) VALUES(?,?,?,?,?,?,?,?,?)', (uid, vehicle['id'], origin, dest, dep, seats, num(d, 'price', 0, 10000000), block(d, 'notes', 1000, required=False), req_id))
             if req_id:
@@ -582,11 +596,15 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE requests SET status='cancelled' WHERE id=?", (req['id'],))
             return self.write(c, {'ok': True})
         if post and path == '/api/payment':
+            c.execute('BEGIN IMMEDIATE')
             method = txt(d, 'method')
             require(method in METHODS, 'Invalid method', 400)
             b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.id=?', (num(d, 'id', 1, 2**31),)).fetchone()
             require(b and b['owner'] == uid and b['status'] in ('accepted', 'boarded', 'completed'), 'Booking not found', 404)
             require(method != 'Free' or b['total'] == 0, 'Nonzero fare', 400)
+            require(b['payment'] != 'recorded' or b['method'] == method, 'Payment already recorded; contact support for corrections', 409)
+            if b['payment'] != 'recorded':
+                c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)', (uid, 'payment_recorded:' + method, b['id'], now()))
             c.execute("UPDATE bookings SET payment='recorded', method=? WHERE id=?", (method, b['id']))
             return self.write(c, {'ok': True})
         if post and path == '/api/expense':
@@ -606,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             notify_user(c, target, f"New message from {u['name']}.", f"#booking/{b['id']}")
             return self.write(c, {'ok': True})
         if post and path == '/api/cancel-trip':
+            c.execute('BEGIN IMMEDIATE')
             tid = num(d, 'id', 1, 2**31)
             t = c.execute('SELECT id,status,request_id FROM trips WHERE id=? AND uid=?', (tid, uid)).fetchone()
             require(t, 'Trip not found', 404)
@@ -623,6 +642,8 @@ class Handler(BaseHTTPRequestHandler):
             tid = num(d, 'id', 1, 2**31)
             c.execute('BEGIN IMMEDIATE')
             require(c.execute("SELECT id FROM trips WHERE id=? AND uid=? AND status='open'", (tid, uid)).fetchone(), 'Trip not found', 404)
+            require(c.execute('SELECT departure FROM trips WHERE id=?', (tid,)).fetchone()['departure'] <= sast_stamp(), 'Cannot complete before departure', 409)
+            c.execute("UPDATE requests SET status='fulfilled' WHERE trip=? AND status='matched'", (tid,))
             c.execute("UPDATE trips SET status='completed' WHERE id=?", (tid,))
             c.execute("UPDATE bookings SET status='completed' WHERE trip=? AND status='boarded'", (tid,))
             c.execute("UPDATE bookings SET status='cancelled' WHERE trip=? AND status IN ('pending','accepted')", (tid,))

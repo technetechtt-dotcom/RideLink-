@@ -1,4 +1,4 @@
-import unittest, tempfile, subprocess, os, time, json, urllib.request, urllib.error, http.cookiejar, sys, re
+import sqlite3, unittest, tempfile, subprocess, os, time, json, urllib.request, urllib.error, http.cookiejar, sys, re
 from pathlib import Path
 class Smoke(unittest.TestCase):
  def test_flow(self):
@@ -19,7 +19,9 @@ class Smoke(unittest.TestCase):
     for c,name in [(driver,'Driver'),(commuter,'Commuter')]:call(c,'register',dict(name=name,email=name.lower()+'@example.com',phone='0821234567',password='test-password-123'))
     call(driver,'vehicle',dict(make='Toyota',plate='ABC123',seats=2,kind='Private motorist',notes='Offline review'))
     v=call(driver,'dashboard')['vehicles'][0]['id']; trip=dict(vehicle=v,origin='Kimberley',destination='Bloemfontein',departure='2099-01-01T08:00',seats=2,price=15000)
-    call(driver,'trip',trip,403);call(admin,'login',dict(email='admin@example.com',password='test-admin-password'));call(driver,'verify',dict(vehicle=v,status='approved',expiry='2099-01-02'),403);call(admin,'verify',dict(vehicle=v,status='approved',expiry='2099-01-02'));call(driver,'trip',trip);t=call(guest,'trips')[0]['id'];b=call(guest,'book',dict(trip=t,name='Guest',phone='0820000000',seats=2)); b2=call(commuter,'book',dict(trip=t,seats=1));call(driver,'booking-action',dict(id=b['reference'],action='accepted'));call(driver,'booking-action',dict(id=b2['reference'],action='accepted'),409);self.assertEqual(call(guest,'guest',dict(secret=b['secret']))['status'],'accepted');call(driver,'payment',dict(id=b['reference'],method='Cash'));call(driver,'booking-action',dict(id=b['reference'],action='boarded'));call(driver,'expense',dict(trip=t,category='Fuel',amount=5000));call(driver,'complete-trip',dict(id=t));self.assertEqual(call(driver,'dashboard')['incoming'][1]['status'],'completed');self.assertEqual(call(guest,'trips'),[]);r=call(guest,'request',dict(name='Guest',phone='0820000000',origin='A',destination='B',departure='2099-01-01T08:00',seats=1,budget=0));self.assertEqual(call(guest,'guest',dict(secret=r['secret']))['status'],'open')
+    call(driver,'trip',trip,403);call(admin,'login',dict(email='admin@example.com',password='test-admin-password'));call(driver,'verify',dict(vehicle=v,status='approved',expiry='2099-01-02'),403);call(admin,'verify',dict(vehicle=v,status='approved',expiry='2099-01-02'));call(driver,'trip',trip);t=call(guest,'trips')[0]['id'];b=call(guest,'book',dict(trip=t,name='Guest',phone='0820000000',seats=2)); b2=call(commuter,'book',dict(trip=t,seats=1));call(driver,'booking-action',dict(id=b['reference'],action='accepted'));call(driver,'booking-action',dict(id=b2['reference'],action='accepted'),409);self.assertEqual(call(guest,'guest',dict(secret=b['secret']))['status'],'accepted');call(driver,'payment',dict(id=b['reference'],method='Cash'));call(driver,'booking-action',dict(id=b['reference'],action='boarded'));call(driver,'expense',dict(trip=t,category='Fuel',amount=5000));call(driver,'complete-trip',dict(id=t),409);
+    with sqlite3.connect(tmp+'/test.db') as conn: conn.execute("UPDATE trips SET departure='2000-01-01T08:00' WHERE id=?", (t,))
+    call(driver,'complete-trip',dict(id=t));self.assertEqual(call(driver,'dashboard')['incoming'][1]['status'],'completed');self.assertEqual(call(guest,'trips'),[]);r=call(guest,'request',dict(name='Guest',phone='0820000000',origin='A',destination='B',departure='2099-01-01T08:00',seats=1,budget=0));self.assertEqual(call(guest,'guest',dict(secret=r['secret']))['status'],'open')
     origin='http://127.0.0.1:'+port
     self.assertIn(b'href="#safety"', urllib.request.urlopen(origin+'/', timeout=5).read())
     self.assertIn(b'id="app"', urllib.request.urlopen(origin+'/safety', timeout=5).read())
@@ -53,7 +55,7 @@ class Smoke(unittest.TestCase):
     extra=client(); call(extra,'register',dict(name='Temp',email='temp@example.com',phone='0829999999',password='test-password-123'))
     call(extra,'account/delete',dict(confirm='DELETE',password='test-password-123')); self.assertIsNone(call(extra,'me'))
     call(extra,'login',dict(email='temp@example.com',password='test-password-123'),401)
-    cid=call(commuter,'me')['id']; call(admin,'user-status',dict(id=cid,action='suspend')); call(commuter,'dashboard',status=403)
+    cid=call(commuter,'me')['id']; call(admin,'user-status',dict(id=cid,action='suspend')); call(commuter,'dashboard',status=401)
     call(admin,'user-status',dict(id=cid,action='restore')); call(commuter,'login',dict(email='commuter@example.com',password='new-password-123'))
     self.assertEqual(call(commuter,'me')['name'],'Commuter Updated')
    finally:p.terminate();p.wait()

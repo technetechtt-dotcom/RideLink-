@@ -1,4 +1,5 @@
 import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, time, threading
+from security import guest_digest, guest_expiry
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
@@ -66,6 +67,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
         ensure_column(c, 'users', 'active', 'INTEGER NOT NULL DEFAULT 1')
         ensure_column(c, 'trips', 'request_id', 'INTEGER')
         ensure_column(c, 'requests', 'trip', 'INTEGER')
+        for table in ('bookings', 'requests'):
+            ensure_column(c, table, 'secret_expires', 'TEXT')
+            for record in c.execute(f'SELECT id,secret FROM {table} WHERE secret_expires IS NULL').fetchall():
+                c.execute(f'UPDATE {table} SET secret=?,secret_expires=? WHERE id=?', (guest_digest(record['secret']), guest_expiry(), record['id']))
         c.execute('DELETE FROM sessions WHERE expires<=?', (now(),))
         cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=90)).isoformat()
         c.execute('DELETE FROM notifications WHERE created<?', (cutoff,))
@@ -238,7 +243,7 @@ def create_booking(c, d, u, uid):
     used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (tid,))
     require(seats <= t['seats'] - used, 'Not enough seats', 409)
     secret = secrets.token_urlsafe(24)
-    cur = c.execute('INSERT INTO bookings(trip,uid,name,phone,seats,total,secret,created) VALUES(?,?,?,?,?,?,?,?)', (tid, uid, name, phone, seats, seats * t['price'], secret, now()))
+    cur = c.execute('INSERT INTO bookings(trip,uid,name,phone,seats,total,secret,created,secret_expires) VALUES(?,?,?,?,?,?,?,?,?)', (tid, uid, name, phone, seats, seats * t['price'], guest_digest(secret), now(), guest_expiry()))
     notify_user(c, t['uid'], f'New seat request from {name}.', f"#booking/{cur.lastrowid}")
     return {'reference': cur.lastrowid, 'secret': secret, 'type': 'booking'}
 
@@ -366,6 +371,10 @@ class Handler(BaseHTTPRequestHandler):
             require(ok, 'Invalid credentials', 401)
             require(user['active'] != 0, 'Account disabled', 403)
             return self.issue_session(c, user)
+        if post and path == '/api/session/renew':
+            require(u, 'Sign in required', 401)
+            c.execute('DELETE FROM sessions WHERE token=?', (hashed,))
+            return self.issue_session(c, u)
         if post and path == '/api/logout':
             if hashed:
                 c.execute('DELETE FROM sessions WHERE token=?', (hashed,))
@@ -391,13 +400,13 @@ class Handler(BaseHTTPRequestHandler):
             name = u['name'] if u else txt(d, 'name')
             phone = u['phone'] if u else txt(d, 'phone', 30)
             secret = secrets.token_urlsafe(24)
-            cur = c.execute('INSERT INTO requests(uid,name,phone,origin,destination,departure,seats,budget,secret) VALUES(?,?,?,?,?,?,?,?,?)', (uid, name, phone, txt(d, 'origin'), txt(d, 'destination'), departure(d), num(d, 'seats', 1, 22), num(d, 'budget', 0, 10000000), secret))
+            cur = c.execute('INSERT INTO requests(uid,name,phone,origin,destination,departure,seats,budget,secret,secret_expires) VALUES(?,?,?,?,?,?,?,?,?,?)', (uid, name, phone, txt(d, 'origin'), txt(d, 'destination'), departure(d), num(d, 'seats', 1, 22), num(d, 'budget', 0, 10000000), guest_digest(secret), guest_expiry()))
             return self.write(c, {'reference': cur.lastrowid, 'secret': secret, 'type': 'request'})
         if post and path == '/api/guest':
             limit('guest:' + ip, 60, 600)
-            secret = txt(d, 'secret', 200)
+            secret = guest_digest(txt(d, 'secret', 200))
             b = c.execute('''SELECT b.id,b.status,b.seats,b.total,b.payment,t.origin,t.destination,t.departure,u.name AS driver,u.phone AS driver_phone
-              FROM bookings b JOIN trips t ON t.id=b.trip JOIN users u ON u.id=t.uid WHERE b.secret=?''', (secret,)).fetchone()
+              FROM bookings b JOIN trips t ON t.id=b.trip JOIN users u ON u.id=t.uid WHERE b.secret=? AND b.secret_expires>?''', (secret, now())).fetchone()
             if b:
                 data = dict(b)
                 if data['status'] not in ('accepted', 'boarded', 'completed'):
@@ -405,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                 data['messages'] = message_rows(c, b['id'], None, guest=True)
                 data['cancellable'] = b['status'] in ('pending', 'accepted')
                 return self.reply(data)
-            r = c.execute('SELECT id,status,origin,destination,departure,seats,budget FROM requests WHERE secret=?', (secret,)).fetchone()
+            r = c.execute('SELECT id,status,origin,destination,departure,seats,budget FROM requests WHERE secret=? AND secret_expires>?', (secret, now())).fetchone()
             require(r, 'Reference not found', 404)
             data = dict(r)
             data['cancellable'] = r['status'] in ('open', 'matched')
@@ -413,24 +422,24 @@ class Handler(BaseHTTPRequestHandler):
         if post and path == '/api/guest-action':
             limit('guest-action:' + ip, 30, 600)
             c.execute('BEGIN IMMEDIATE')
-            secret = txt(d, 'secret', 200)
+            secret = guest_digest(txt(d, 'secret', 200))
             require(txt(d, 'action') == 'cancelled', 'Invalid action', 400)
-            b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?', (secret,)).fetchone()
+            b = c.execute('SELECT b.*,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=? AND b.secret_expires>?', (secret, now())).fetchone()
             if b:
                 require(b['status'] in ('pending', 'accepted'), 'Invalid transition', 409)
                 c.execute("UPDATE bookings SET status='cancelled' WHERE id=?", (b['id'],))
                 notify_user(c, b['owner'], f"{b['name']} cancelled a booking.", f"#booking/{b['id']}")
                 return self.write(c, {'ok': True})
-            r = c.execute('SELECT * FROM requests WHERE secret=?', (secret,)).fetchone()
+            r = c.execute('SELECT * FROM requests WHERE secret=? AND secret_expires>?', (secret, now())).fetchone()
             require(r, 'Reference not found', 404)
             require(r['status'] in ('open', 'matched'), 'Invalid transition', 409)
             c.execute("UPDATE requests SET status='cancelled' WHERE id=?", (r['id'],))
             return self.write(c, {'ok': True})
         if post and path == '/api/guest-message':
             limit('msg:' + ip, 40, 600)
-            secret = txt(d, 'secret', 200)
+            secret = guest_digest(txt(d, 'secret', 200))
             body = block(d, 'body', 1000)
-            b = c.execute('SELECT b.id,b.name,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=?', (secret,)).fetchone()
+            b = c.execute('SELECT b.id,b.name,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=? AND b.secret_expires>?', (secret, now())).fetchone()
             require(b, 'Reference not found', 404)
             c.execute('INSERT INTO messages(booking,uid,name,body,created) VALUES(?,?,?,?,?)', (b['id'], None, b['name'], body, now()))
             notify_user(c, b['owner'], f"New message from {b['name']}.", f"#booking/{b['id']}")
@@ -495,6 +504,10 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE bookings SET status='cancelled' WHERE status IN ('pending','accepted') AND trip IN (SELECT id FROM trips WHERE uid=?)", (uid,))
             c.execute("UPDATE requests SET status='cancelled' WHERE uid=? AND status IN ('open','matched')", (uid,))
             c.execute("UPDATE bookings SET name='Deleted user', phone='' WHERE uid=?", (uid,))
+            c.execute("UPDATE requests SET name='Deleted user',phone='' WHERE uid=?", (uid,))
+            c.execute("UPDATE messages SET name='Deleted user' WHERE uid=?", (uid,))
+            c.execute("UPDATE support SET name='Deleted user',email='' WHERE uid=?", (uid,))
+            c.execute('DELETE FROM notifications WHERE uid=?', (uid,))
             salt = secrets.token_hex(16)
             c.execute("UPDATE users SET name='Deleted user', email=?, phone='', salt=?, pw=?, active=0 WHERE id=?", (f'deleted-{uid}@users.invalid', salt, hashpw(secrets.token_urlsafe(32), salt), uid))
             c.execute('DELETE FROM sessions WHERE uid=?', (uid,))

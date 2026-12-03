@@ -1,5 +1,6 @@
 import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, time, threading
 from security import guest_digest, guest_expiry
+from safety import CATEGORIES, OPTIONAL, eligible, blocked, strict
 from database import postgres, migrate, pg_rate_limit
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -73,6 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_booking ON messages(booking);
 CREATE INDEX IF NOT EXISTS idx_notifications_uid ON notifications(uid, seen);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
 ''')
+        if not os.getenv('DATABASE_URL'):
+            c.executescript("CREATE TABLE IF NOT EXISTS compliance_reviews (vehicle INTEGER NOT NULL REFERENCES vehicles(id), category TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('approved','rejected','not_applicable')), expiry TEXT NOT NULL, reviewer INTEGER NOT NULL REFERENCES users(id), evidence_ref TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY(vehicle,category));\nCREATE TABLE IF NOT EXISTS incidents (ref TEXT PRIMARY KEY, reporter INTEGER NOT NULL REFERENCES users(id), booking INTEGER REFERENCES bookings(id), category TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS user_blocks (blocker INTEGER NOT NULL REFERENCES users(id), blocked INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, PRIMARY KEY(blocker,blocked), CHECK(blocker<>blocked));\nCREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status,created);\nCREATE INDEX IF NOT EXISTS idx_demand_routes ON requests(status,departure,origin,destination);\n")
         ensure_column(c, 'users', 'active', 'INTEGER NOT NULL DEFAULT 1')
         ensure_column(c, 'trips', 'request_id', 'INTEGER')
         ensure_column(c, 'requests', 'trip', 'INTEGER')
@@ -193,15 +196,15 @@ def public_trips(c, query):
         q += ' AND v.kind=?'
         args.append(kind)
     q += ' ORDER BY departure'
-    return rows(c, q, args)
+    return [t for t in rows(c, q, args) if eligible(c, t['vehicle'], t['departure'][:10])]
 
 def trip_detail(c, tid, uid):
     t = c.execute('''SELECT t.id,t.uid,t.origin,t.destination,t.departure,t.seats,t.price,t.notes,t.status,
-      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,u.active AS driver_active,
+      v.make,v.kind,v.status AS verification,v.expiry,u.name AS driver,u.active AS driver_active,t.vehicle,
       max(0, t.seats-COALESCE((SELECT SUM(seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0)) AS available
       FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?''', (tid,)).fetchone()
     require(t, 'Trip not found', 404)
-    live = t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
+    live = eligible(c, t['vehicle'], t['departure'][:10]) and t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp()
     require(live or uid == t['uid'], 'Trip not found', 404)
     return {
         'id': t['id'], 'uid': t['uid'], 'origin': t['origin'], 'destination': t['destination'], 'departure': t['departure'],
@@ -211,7 +214,7 @@ def trip_detail(c, tid, uid):
 
 def load_booking(c, bid):
     return c.execute('''SELECT b.id,b.trip,b.uid AS passenger,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,b.created,
-      t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,v.status AS verification,v.expiry,(SELECT active FROM users WHERE id=t.uid) AS driver_active
+      t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,t.vehicle,v.status AS verification,v.expiry,(SELECT active FROM users WHERE id=t.uid) AS driver_active
       FROM bookings b JOIN trips t ON t.id=b.trip JOIN vehicles v ON v.id=t.vehicle WHERE b.id=?''', (bid,)).fetchone()
 
 def booking_view(c, b, uid):
@@ -232,6 +235,8 @@ def apply_booking_action(c, b, action, actor):
         require(action == 'cancelled', 'Invalid transition', 409)
     else:
         require(b['owner'] == actor or (action == 'cancelled' and b['passenger'] == actor), 'Not authorised', 403)
+    if action in ('accepted','boarded'):
+        require(eligible(c, b['vehicle'], b['departure'][:10]) and not blocked(c, b['owner'], b['passenger']), 'Compliance or contact restriction', 409)
     if action == 'accepted':
         used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (b['trip'],))
         require(b['driver_active'] == 1 and b['departure'] > sast_stamp() and b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
@@ -251,6 +256,7 @@ def create_booking(c, d, u, uid):
     t = c.execute("SELECT t.*,v.status AS verification,v.expiry,u.active AS driver_active FROM trips t JOIN vehicles v ON v.id=t.vehicle JOIN users u ON u.id=t.uid WHERE t.id=?", (tid,)).fetchone()
     require(t and t['driver_active'] == 1 and t['status'] == 'open' and t['verification'] == 'approved' and t['expiry'] and t['expiry'] >= t['departure'][:10] and t['departure'] > sast_stamp(), 'Trip unavailable', 409)
     require(t['uid'] != uid, 'Cannot book your own trip', 400)
+    require(eligible(c, t['vehicle'], t['departure'][:10]) and not blocked(c, uid, t['uid']), 'Trip unavailable', 409)
     if uid:
         require(not c.execute("SELECT id FROM bookings WHERE trip=? AND uid=? AND status IN ('pending','accepted','boarded')", (tid, uid)).fetchone(), 'You already have an active booking on this trip', 409)
     require(not c.execute("SELECT id FROM bookings WHERE trip=? AND phone=? AND status IN ('pending','accepted','boarded')", (tid, phone)).fetchone(), 'You already have an active booking on this trip', 409)
@@ -406,6 +412,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(public_trips(c, query))
         if not post and path == '/api/trip':
             return self.reply(trip_detail(c, qint(query, 'id'), uid))
+        if not post and path == '/api/demand':
+            return self.reply(rows(c,"SELECT origin,destination,COUNT(*) AS requests,SUM(seats) AS seats FROM requests WHERE status='open' AND departure>? GROUP BY origin,destination HAVING COUNT(*)>=3 ORDER BY SUM(seats) DESC LIMIT 30",(sast_stamp(),)))
         if not post and path == '/api/requests':
             return self.reply(rows(c, "SELECT id,origin,destination,departure,seats,budget FROM requests WHERE status='open' AND departure>? ORDER BY departure", (sast_stamp(),)))
         if post and path == '/api/book':
@@ -458,8 +466,9 @@ class Handler(BaseHTTPRequestHandler):
             limit('msg:' + ip, 40, 600)
             secret = guest_digest(txt(d, 'secret', 200))
             body = block(d, 'body', 1000)
-            b = c.execute('SELECT b.id,b.name,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=? AND b.secret_expires>?', (secret, now())).fetchone()
+            b = c.execute('SELECT b.id,b.name,b.uid AS passenger,t.uid AS owner FROM bookings b JOIN trips t ON t.id=b.trip WHERE b.secret=? AND b.secret_expires>?', (secret, now())).fetchone()
             require(b, 'Reference not found', 404)
+            require(not blocked(c,b['owner'],b['passenger']), 'Messaging restricted',403)
             c.execute('INSERT INTO messages(booking,uid,name,body,created) VALUES(?,?,?,?,?)', (b['id'], None, b['name'], body, now()))
             notify_user(c, b['owner'], f"New message from {b['name']}.", f"#booking/{b['id']}")
             return self.write(c, {'ok': True})
@@ -477,6 +486,55 @@ class Handler(BaseHTTPRequestHandler):
             return self.write(c, {'ok': True})
         if not u:
             require(False, 'Account disabled' if disabled else 'Sign in required', 403 if disabled else 401)
+        if not post and path == '/api/safety-center':
+            return self.reply({'incidents': rows(c,'SELECT ref,category,status,created FROM incidents WHERE reporter=? ORDER BY created DESC LIMIT 50',(uid,)), 'blocks':rows(c,'SELECT blocked FROM user_blocks WHERE blocker=?',(uid,)), 'reviews': rows(c,'SELECT cr.vehicle,cr.category,cr.decision,cr.expiry FROM compliance_reviews cr JOIN vehicles v ON v.id=cr.vehicle WHERE v.uid=?',(uid,))})
+        if post and path == '/api/incident':
+            limit('incident:'+str(uid), 10, 3600)
+            category = txt(d,'category',40)
+            require(category in ('Safety concern','Harassment','Fraud','Transport complaint','Other'), 'Invalid category',400)
+            bid = d.get('booking')
+            if bid not in (None,''):
+                bid = num(d,'booking',1,2**31)
+                b = load_booking(c,bid)
+                require(b and uid in (b['owner'],b['passenger']), 'Booking not found',404)
+            else:
+                bid = None
+            ref = secrets.token_hex(16)
+            c.execute('INSERT INTO incidents(ref,reporter,booking,category,description,created) VALUES(?,?,?,?,?,?)',(ref,uid,bid,category,block(d,'description',2000),now()))
+            for admin in rows(c,"SELECT id FROM users WHERE role='admin' AND active=1"):
+                notify_user(c,admin['id'],'A safety report requires human review.','#admin')
+            return self.write(c,{'reference':ref})
+        if post and path == '/api/block-user':
+            target = num(d,'id',1,2**31)
+            require(target != uid and c.execute('SELECT id FROM users WHERE id=? AND active=1',(target,)).fetchone(),'Invalid user',400)
+            require(txt(d,'action') in ('block','unblock'),'Invalid action',400)
+            if d['action']=='block':
+                c.execute('INSERT OR IGNORE INTO user_blocks VALUES(?,?,?)',(uid,target,now()))
+            else:
+                c.execute('DELETE FROM user_blocks WHERE blocker=? AND blocked=?',(uid,target))
+            return self.write(c,{'ok':True})
+        if post and path == '/api/compliance-review':
+            require(u['role']=='admin')
+            vid = num(d,'vehicle',1,2**31)
+            require(c.execute('SELECT id FROM vehicles WHERE id=?',(vid,)).fetchone(),'Vehicle not found',404)
+            category, decision = txt(d,'category'), txt(d,'decision')
+            require(category in CATEGORIES and decision in ('approved','rejected','not_applicable') and (decision!='not_applicable' or category in OPTIONAL),'Invalid review',400)
+            expiry = datetime.date.fromisoformat(txt(d,'expiry',10)).isoformat()
+            require(expiry >= sast_now().date().isoformat(),'Review expiry must be current',400)
+            evidence = txt(d,'evidence_ref',120)
+            c.execute('INSERT INTO compliance_reviews VALUES(?,?,?,?,?,?,?) ON CONFLICT(vehicle,category) DO UPDATE SET decision=excluded.decision,expiry=excluded.expiry,reviewer=excluded.reviewer,evidence_ref=excluded.evidence_ref,reviewed_at=excluded.reviewed_at',(vid,category,decision,expiry,uid,evidence,now()))
+            if decision=='rejected':
+                c.execute("UPDATE vehicles SET status='suspended' WHERE id=?",(vid,))
+            c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)',(uid,'compliance:'+category+':'+decision,vid,now()))
+            return self.write(c,{'ok':True})
+        if post and path == '/api/incident-review':
+            require(u['role']=='admin')
+            ref,status=txt(d,'ref',40),txt(d,'status',30)
+            require(status in ('reviewing','resolved'),'Invalid status',400)
+            require(c.execute('SELECT ref FROM incidents WHERE ref=?',(ref,)).fetchone(),'Report not found',404)
+            c.execute('UPDATE incidents SET status=? WHERE ref=?',(status,ref))
+            c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)',(uid,'incident:'+ref+':'+status,0,now()))
+            return self.write(c,{'ok':True})
         if not post and path == '/api/dashboard':
             return self.reply({
                 'vehicles': rows(c, 'SELECT * FROM vehicles WHERE uid=?', (uid,)),
@@ -527,6 +585,7 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE messages SET name='Deleted user' WHERE uid=?", (uid,))
             c.execute("UPDATE support SET name='Deleted user',email='' WHERE uid=?", (uid,))
             c.execute('DELETE FROM notifications WHERE uid=?', (uid,))
+            c.execute('DELETE FROM user_blocks WHERE blocker=? OR blocked=?',(uid,uid))
             salt = secrets.token_hex(16)
             c.execute("UPDATE users SET name='Deleted user', email=?, phone='', salt=?, pw=?, active=0 WHERE id=?", (f'deleted-{uid}@users.invalid', salt, hashpw(secrets.token_urlsafe(32), salt), uid))
             c.execute('DELETE FROM sessions WHERE uid=?', (uid,))
@@ -543,6 +602,8 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path == '/api/admin':
             require(u['role'] == 'admin')
             return self.reply({
+                'incidents': rows(c,'SELECT ref,reporter,booking,category,description,status,created FROM incidents ORDER BY created DESC LIMIT 100'),
+                'reviews': rows(c,'SELECT vehicle,category,decision,expiry FROM compliance_reviews'),
                 'vehicles': rows(c, 'SELECT v.*,u.name,u.email FROM vehicles v JOIN users u ON u.id=v.uid ORDER BY v.id DESC'),
                 'audits': rows(c, 'SELECT a.action,a.target,a.created,u.email FROM audits a LEFT JOIN users u ON u.id=a.uid ORDER BY a.id DESC LIMIT 50'),
                 'support': rows(c, 'SELECT id,name,email,message,created,status FROM support ORDER BY id DESC LIMIT 50'),
@@ -566,6 +627,8 @@ class Handler(BaseHTTPRequestHandler):
             vid = num(d, 'vehicle', 1, 2**31)
             owner = c.execute('SELECT uid FROM vehicles WHERE id=?', (vid,)).fetchone()
             require(owner, 'Vehicle not found', 404)
+            if status == 'approved':
+                require(eligible(c, vid, expiry), 'Complete all required compliance reviews first', 409)
             c.execute('UPDATE vehicles SET status=?,expiry=? WHERE id=?', (status, expiry, vid))
             c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)', (uid, status, vid, now()))
             notify_user(c, owner['uid'], f'Vehicle verification updated: {status}.', '#dashboard')
@@ -594,7 +657,9 @@ class Handler(BaseHTTPRequestHandler):
             vehicle = c.execute('SELECT * FROM vehicles WHERE id=? AND uid=?', (num(d, 'vehicle', 1, 2**31), uid)).fetchone()
             dep = departure(d)
             require(vehicle and vehicle['status'] == 'approved' and vehicle['expiry'] and vehicle['expiry'] >= dep[:10], 'Approved vehicle with current verification required')
+            require(eligible(c, vehicle['id'], dep[:10]), 'Required compliance reviews are missing or expired', 409)
             origin, dest = txt(d, 'origin'), txt(d, 'destination')
+            require(origin.casefold() != dest.casefold(), 'Origin and destination must differ', 400)
             seats = num(d, 'seats', 1, vehicle['seats'])
             require(not c.execute("SELECT id FROM trips WHERE vehicle=? AND status='open' AND departure=?", (vehicle['id'], dep)).fetchone(), 'Vehicle already scheduled at this departure', 409)
             require(not c.execute("SELECT id FROM trips WHERE uid=? AND lower(origin)=lower(?) AND lower(destination)=lower(?) AND departure=? AND status='open'", (uid, origin, dest, dep)).fetchone(), 'You already listed this trip', 409)
@@ -651,6 +716,7 @@ class Handler(BaseHTTPRequestHandler):
             body = block(d, 'body', 1000)
             b = load_booking(c, num(d, 'booking', 1, 2**31))
             require(b and (b['passenger'] == uid or b['owner'] == uid), 'Booking not found', 404)
+            require(not blocked(c,b['owner'],b['passenger']), 'Messaging restricted',403)
             c.execute('INSERT INTO messages(booking,uid,name,body,created) VALUES(?,?,?,?,?)', (b['id'], uid, u['name'], body, now()))
             target = b['passenger'] if uid == b['owner'] else b['owner']
             notify_user(c, target, f"New message from {u['name']}.", f"#booking/{b['id']}")

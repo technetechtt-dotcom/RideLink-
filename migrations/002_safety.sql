@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS compliance_reviews (vehicle INTEGER NOT NULL REFERENCES vehicles(id), category TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('approved','rejected','not_applicable')), expiry TEXT NOT NULL, reviewer INTEGER NOT NULL REFERENCES users(id), evidence_ref TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY(vehicle,category));
+CREATE TABLE IF NOT EXISTS incidents (ref TEXT PRIMARY KEY, reporter INTEGER NOT NULL REFERENCES users(id), booking INTEGER REFERENCES bookings(id), category TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_blocks (blocker INTEGER NOT NULL REFERENCES users(id), blocked INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, PRIMARY KEY(blocker,blocked), CHECK(blocker<>blocked));
+CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status,created);
+CREATE INDEX IF NOT EXISTS idx_demand_routes ON requests(status,departure,origin,destination);

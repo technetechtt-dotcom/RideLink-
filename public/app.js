@@ -2,6 +2,8 @@ const app = document.querySelector('#app');
 const nav = document.querySelector('#nav');
 const menuBtn = document.querySelector('#menu');
 const PAGES = ['home', 'request', 'offer', 'guest', 'login', 'register', 'dashboard', 'account', 'inbox', 'admin', 'trip', 'booking', 'how', 'safety', 'help', 'terms', 'privacy', 'contact'];
+const ICONS = {search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',pin:'<path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',car:'<path d="m5 11 2-6h10l2 6M3 12v6h18v-6l-2-1H5l-2 1Zm3 6v2m12-2v2M6 14h2m8 0h2"/>',ticket:'<path d="M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4Z M14 5v3m0 3v2m0 3v3"/>',user:'<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',shield:'<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/>',arrow:'<path d="M4 12h16m-6-6 6 6-6 6"/>',plus:'<path d="M12 5v14M5 12h14"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'};
+const ico = name => '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[name]||ICONS.arrow)+'</svg>';
 const TITLES = {home:'Find a ride', request:'Request a lift', offer:'Offer a ride', guest:'Track a booking', login:'Sign in', register:'Create an account', dashboard:'Dashboard', account:'Account', inbox:'Inbox', admin:'Verification', trip:'Trip', booking:'Booking', how:'How it works', safety:'Safety', help:'Help', terms:'Terms', privacy:'Privacy', contact:'Contact'};
 const INT = ['seats', 'trip', 'vehicle', 'id', 'request', 'booking'];
 const MONEY = ['price', 'budget', 'amount'];
@@ -89,6 +91,9 @@ function bounce() {
 function navigation(page) {
   const link = (href, label) => `<a href="${href}"${page === href.slice(1) ? ' class="active" aria-current="page"' : ''}>${label}</a>`;
   const inbox = me && me.unseen ? `Inbox (${me.unseen})` : 'Inbox';
+  const mobile = document.querySelector('#mobileNav');
+  const shortcut = (href,label,icon) => '<a href="'+href+'"'+(page===href.slice(1)?' aria-current="page"':'')+'>'+ico(icon)+'<span>'+label+'</span></a>';
+  mobile.innerHTML = shortcut('#home','Explore','search')+shortcut('#request','Request','pin')+shortcut('#offer','Offer','plus')+shortcut('#guest','Track','ticket')+(me?shortcut('#dashboard','My trips','grid'):shortcut('#login','Account','user'));
   nav.innerHTML = `${link('#home', 'Find a ride')}${link('#request', 'Request a lift')}${link('#offer', 'Offer a ride')}${link('#guest', 'Track booking')}${me ? `${link('#dashboard', 'Dashboard')}${link('#inbox', inbox)}${link('#account', 'Account')}${me.role === 'admin' ? link('#admin', 'Verification') : ''}<button type="button" class="secondary" data-action="logout">Sign out</button>` : `${link('#login', 'Sign in')}${link('#register', 'Register')}`}`;
 }
 function notFound() {
@@ -96,7 +101,7 @@ function notFound() {
 }
 function tripCard(t) {
   const book = t.available > 0 && me?.id !== t.uid ? `<details><summary>Request seats</summary><p class="muted">Your name and phone are shared with the driver after you request a seat. They are not shown on the public board.</p>${form('book', hidden('trip', t.id) + guestFields() + field('seats', 'Seats', 'number', `min="1" max="${t.available}" value="1"`), 'Send booking request')}</details>` : '';
-  return `<article class="card"><div class="row">${tag(t.kind)}${pill(t.status || 'open')}</div><p class="route">${esc(t.origin)} → ${esc(t.destination)}</p><p>${when(t.departure)} SAST</p><p>${esc(t.driver)} · ${esc(t.make)}</p>${t.notes ? `<p class="muted">${esc(t.notes)}</p>` : ''}<div class="row"><span class="money">${money(t.price)} <small>/ seat</small></span><b>${t.available} seats left</b></div><a class="btn secondary" href="#trip/${t.id}">View trip</a>${book}</article>`;
+  return `<article class="card trip-card"><div class="row">${tag(t.kind)}<span class="review-label">${ico('shield')} Manual review</span></div><div class="route-line"><div class="route-points"><i></i><i></i></div><div><strong>${esc(t.origin)}</strong><strong>${esc(t.destination)}</strong></div></div><p class="trip-meta">${ico('clock')} ${when(t.departure)} SAST</p><p class="trip-meta">${ico('car')} ${esc(t.driver)} · ${esc(t.make)}</p>${t.notes ? `<p class="muted">${esc(t.notes)}</p>` : ''}<div class="row"><span class="money">${money(t.price)} <small>/ seat</small></span><b>${t.available} seats left</b></div><a class="btn secondary" href="#trip/${t.id}">View trip</a>${book}</article>`;
 }
 function paymentForm(b) {
   if (!['accepted', 'boarded', 'completed'].includes(b.status)) return '';
@@ -151,7 +156,14 @@ async function viewHome(params) {
   cache.trips = trips;
   const shown = trips.filter(t => matchTrip(t, params));
   const empty = !trips.length ? '<p>No rides advertised yet. <a href="#request">Request a lift</a> or <a href="#offer">offer a journey</a>.</p>' : '<p>No matching rides. <a href="#request">Request a lift</a> or clear the search.</p>';
-  return `<section class="hero"><span class="eyebrow">South Africa · Intercity mobility</span><h1>Going somewhere?<br>Find your seat.</h1><p>Share a journey, request a lift, or book a long-distance taxi or shuttle. No account is required to search or book.</p><a class="btn" href="#request">Request a lift</a><a class="btn secondary" href="#offer">Offer your seats</a></section><section class="card"><h2>Find available transport</h2><form data-search="rides"><div class="grid">${optionalField('from', 'From', 'text', `list="places" value="${esc(params.from || '')}"`)}${optionalField('to', 'To', 'text', `list="places" value="${esc(params.to || '')}"`)}${optionalField('date', 'Travel date', 'date', `value="${esc(params.date || '')}"`)}${opt('type', 'Transport type', ['All', 'Private motorist', 'Long-distance taxi', 'Seven-seater', 'Shuttle'], params.type || 'All')}</div><button>Search rides</button></form></section><h2>Upcoming departures</h2><div class="grid" id="trips">${shown.map(tripCard).join('') || empty}</div>`;
+  const active = Object.values(params).some(Boolean);
+  const quickRoutes = [['Johannesburg','Pretoria'],['Kimberley','Bloemfontein'],['Cape Town','George'],['Durban','Johannesburg']];
+  return `<section class="hero"><div class="hero-copy"><span class="eyebrow">THE ROAD IS BETTER TOGETHER</span><h1>Every journey.<br><em>More possibilities.</em></h1><p>Find your next ride across South Africa. Share a seat, connect with a driver, or offer a journey of your own.</p><div class="hero-links"><a class="btn hero-primary" href="#offer">${ico('plus')} Offer a ride</a><a class="hero-text" href="#how">How it works ${ico('arrow')}</a></div></div><div class="hero-art" aria-hidden="true"><svg viewBox="0 0 480 280" fill="none"><defs><linearGradient id="land" x2="0" y2="1"><stop stop-color="#396b57"/><stop offset="1" stop-color="#163e35"/></linearGradient></defs><circle cx="360" cy="67" r="44" fill="#e9c785"/><path d="M0 180 100 88l83 75 80-98 112 104 105-52v163H0Z" fill="#32604e"/><path d="M0 210 95 145l90 40 117-66 178 66v95H0Z" fill="#47745d"/><path d="M0 226Q165 150 263 206T480 197v83H0Z" fill="#183e35"/><path d="M93 280Q320 214 276 191T310 147" stroke="#c8d9c8" stroke-width="42"/><path d="M93 280Q320 214 276 191T310 147" stroke="#3c4b48" stroke-width="32"/><path d="M93 280Q320 214 276 191T310 147" stroke="#f2d49b" stroke-width="2.5" stroke-dasharray="13 12"/><path d="M212 224h65l12 14v14h-94v-15l17-13Z" fill="#d5ecb3"/><path d="m219 224 11-15h31l12 15Z" fill="#a9d7c8"/><circle cx="214" cy="251" r="9" fill="#142c28"/><circle cx="271" cy="251" r="9" fill="#142c28"/></svg><span class="art-label">MADE FOR THE JOURNEY</span></div></section>
+  <section class="card search-card"><div class="search-heading"><div><span class="section-kicker">PLAN YOUR NEXT MOVE</span><h2>Where are you going?</h2></div><span class="guest-note">${ico('ticket')} No account needed to book</span></div><form data-search="rides"><div class="search-fields">${optionalField('from','Leaving from','text',`list="places" placeholder="e.g. Kimberley" value="${esc(params.from || '')}"`)}${optionalField('to','Going to','text',`list="places" placeholder="e.g. Bloemfontein" value="${esc(params.to || '')}"`)}${optionalField('date','Travel date','date',`value="${esc(params.date || '')}"`)}${opt('type','Transport type',['All','Private motorist','Long-distance taxi','Seven-seater','Shuttle'],params.type || 'All')}<button>${ico('search')} Search rides</button></div></form></section>
+  <div class="quick-routes"><span>Explore routes</span>${quickRoutes.map(([from,to])=>`<a href="#home?${new URLSearchParams({from,to})}">${esc(from)} ${ico('arrow')} ${esc(to)}</a>`).join('')}</div>
+  <section class="departures"><div class="section-heading"><div><span class="section-kicker">FIND YOUR SEAT</span><h2>${active?'Search results':'Upcoming departures'}</h2><p class="muted">${shown.length} matching ${shown.length===1?'journey':'journeys'}</p></div>${active?'<a class="btn secondary" href="#home">Clear filters</a>':''}</div><div class="grid trip-grid" id="trips">${shown.map(tripCard).join('') || `<section class="card empty-state"><div class="empty-icon">${ico('car')}</div><h3>${trips.length?'No matching journeys':'Your next journey starts here'}</h3><p>${empty}</p><a class="btn" href="#request">Request a lift</a></section>`}</div></section>
+  <section class="feature-grid"><a class="feature-card" href="#request"><span class="feature-icon">${ico('pin')}</span><h3>Need a lift?</h3><p>Tell drivers where you want to go.</p><span>Request a lift ${ico('arrow')}</span></a><a class="feature-card" href="#offer"><span class="feature-icon">${ico('car')}</span><h3>Have a spare seat?</h3><p>Offer a journey and share travel costs.</p><span>Offer a ride ${ico('arrow')}</span></a><a class="feature-card" href="#safety"><span class="feature-icon">${ico('shield')}</span><h3>Travel informed</h3><p>Understand vehicle reviews and safer travel practices.</p><span>Safety guide ${ico('arrow')}</span></a></section>`;
+
 }
 function viewAuth(page) {
   const register = page === 'register';
@@ -244,7 +256,8 @@ async function render() {
   menuBtn.setAttribute('aria-expanded', 'false');
   document.title = (TITLES[page] || 'Page') + ' · RideLink SA';
   app.setAttribute('aria-busy', 'true');
-  app.innerHTML = '<p>Loading…</p>';
+  app.dataset.page = page;
+  app.innerHTML = '<div class="loading-state" role="status"><span class="spinner"></span> Loading your journey…</div>';
   try {
     if (me) {
       try {
@@ -296,7 +309,9 @@ app.addEventListener('submit', async e => {
   const ep = f.dataset.endpoint;
   const d = Object.fromEntries(new FormData(f));
   const btn = f.querySelector('button');
+  const original = btn.innerHTML;
   btn.disabled = true;
+  btn.textContent = 'Please wait…';
   try {
     for (const k of MONEY) if (k in d) d[k] = toCents(d[k]);
     for (const k of INT) if (k in d) {
@@ -318,11 +333,11 @@ app.addEventListener('submit', async e => {
     notify('Saved');
     await render();
   } catch (err) { notify(err.message); }
-  finally { if (btn.isConnected) btn.disabled = false; }
+  finally { if (btn.isConnected) { btn.disabled = false; btn.innerHTML = original; } }
 });
 document.addEventListener('click', async e => {
   const link = e.target.closest('a');
-  if (link && (link.closest('#nav') || link.closest('#foot'))) {
+  if (link && (link.closest('#nav') || link.closest('#foot') || link.closest('#mobileNav'))) {
     nav.classList.remove('open');
     menuBtn.setAttribute('aria-expanded', 'false');
   }

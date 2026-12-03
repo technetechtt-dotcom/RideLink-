@@ -8,8 +8,8 @@ from server import Handler, init
 if os.getenv("APP_ENV") == "production":
     if os.getenv("SECURE_COOKIE") != "1":
         raise RuntimeError("Production requires SECURE_COOKIE=1")
-    if not os.getenv("DB_PATH"):
-        raise RuntimeError("Production requires a persistent DB_PATH")
+    if not os.getenv("DATABASE_URL") and not os.getenv("DB_PATH"):
+        raise RuntimeError("Production requires DATABASE_URL or persistent DB_PATH")
     if os.getenv("TRUST_PROXY") == "1":
         raise RuntimeError("Forwarded client addresses are not trusted by this adapter")
 

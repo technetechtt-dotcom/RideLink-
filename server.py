@@ -1,5 +1,6 @@
 import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, time, threading
 from security import guest_digest, guest_expiry
+from database import postgres, migrate, pg_rate_limit
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
@@ -19,6 +20,8 @@ _hit_lock = threading.Lock()
 
 
 def db():
+    if os.getenv('DATABASE_URL'):
+        return postgres()
     c = sqlite3.connect(DB, timeout=15)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
@@ -40,13 +43,19 @@ def hashpw(password, salt):
     return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
 
 def ensure_column(c, table, name, definition):
+    if os.getenv('DATABASE_URL'):
+        c.execute(f'ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {definition}')
+        return
     have = {row[1] for row in c.execute(f'PRAGMA table_info({table})')}
     if name not in have:
         c.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
 
 def init():
     with db() as c:
-        c.executescript('''
+        if os.getenv('DATABASE_URL'):
+            migrate(c)
+        else:
+            c.executescript('''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,email TEXT UNIQUE,phone TEXT,salt TEXT,pw TEXT,role TEXT DEFAULT 'user');
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires TEXT);
 CREATE TABLE IF NOT EXISTS vehicles(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),make TEXT,plate TEXT,seats INTEGER,kind TEXT,status TEXT DEFAULT 'pending',notes TEXT DEFAULT '',expiry TEXT);
@@ -130,6 +139,9 @@ def notify_user(c, uid, body, href):
     c.execute('INSERT INTO notifications(uid,body,href,created,seen) VALUES(?,?,?,?,0)', (uid, body[:300], href, now()))
 
 def limit(key, count, window):
+    if os.getenv('DATABASE_URL'):
+        require(pg_rate_limit(key, count, window), 'Too many requests, try again shortly', 429)
+        return
     moment = time.monotonic()
     with _hit_lock:
         arr = [t for t in _hits.get(key, []) if moment - t < window]
@@ -682,6 +694,8 @@ class Handler(BaseHTTPRequestHandler):
             d = self.read_json() if post else {}
             query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
             with db() as c:
+                if post and os.getenv('DATABASE_URL'):
+                    c.execute('SELECT pg_advisory_xact_lock(73192301)')
                 raw = ''
                 for part in (self.headers.get('Cookie') or '').split(';'):
                     part = part.strip()

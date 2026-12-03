@@ -1,5 +1,6 @@
 import os, sqlite3, json, secrets, hashlib, hmac, re, datetime, time, threading
 from security import guest_digest, guest_expiry
+from journey_security import boarding_code, verify_totp
 from safety import CATEGORIES, OPTIONAL, eligible, blocked, strict
 from database import postgres, migrate, pg_rate_limit
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -76,6 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
 ''')
         if not os.getenv('DATABASE_URL'):
             c.executescript("CREATE TABLE IF NOT EXISTS compliance_reviews (vehicle INTEGER NOT NULL REFERENCES vehicles(id), category TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('approved','rejected','not_applicable')), expiry TEXT NOT NULL, reviewer INTEGER NOT NULL REFERENCES users(id), evidence_ref TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY(vehicle,category));\nCREATE TABLE IF NOT EXISTS incidents (ref TEXT PRIMARY KEY, reporter INTEGER NOT NULL REFERENCES users(id), booking INTEGER REFERENCES bookings(id), category TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS user_blocks (blocker INTEGER NOT NULL REFERENCES users(id), blocked INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, PRIMARY KEY(blocker,blocked), CHECK(blocker<>blocked));\nCREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status,created);\nCREATE INDEX IF NOT EXISTS idx_demand_routes ON requests(status,departure,origin,destination);\n")
+        ensure_column(c, 'bookings', 'boarding_nonce', 'TEXT')
         ensure_column(c, 'users', 'active', 'INTEGER NOT NULL DEFAULT 1')
         ensure_column(c, 'trips', 'request_id', 'INTEGER')
         ensure_column(c, 'requests', 'trip', 'INTEGER')
@@ -213,7 +215,7 @@ def trip_detail(c, tid, uid):
     }
 
 def load_booking(c, bid):
-    return c.execute('''SELECT b.id,b.trip,b.uid AS passenger,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,b.created,
+    return c.execute('''SELECT b.id,b.trip,b.uid AS passenger,b.name,b.phone,b.seats,b.total,b.status,b.payment,b.method,b.created,b.boarding_nonce,
       t.origin,t.destination,t.departure,t.uid AS owner,t.status AS trip_status,t.seats AS capacity,t.vehicle,v.status AS verification,v.expiry,(SELECT active FROM users WHERE id=t.uid) AS driver_active
       FROM bookings b JOIN trips t ON t.id=b.trip JOIN vehicles v ON v.id=t.vehicle WHERE b.id=?''', (bid,)).fetchone()
 
@@ -225,10 +227,12 @@ def booking_view(c, b, uid):
     }
     if data['role'] == 'driver':
         data['phone'] = b['phone']
+    if data['role'] == 'passenger' and b['status'] == 'accepted' and b['boarding_nonce']:
+        data['boarding_code'] = boarding_code(b['boarding_nonce'])
     data['messages'] = message_rows(c, b['id'], uid)
     return data
 
-def apply_booking_action(c, b, action, actor):
+def apply_booking_action(c, b, action, actor, pin=''):
     transitions = {'pending': ['accepted', 'rejected', 'cancelled'], 'accepted': ['boarded', 'cancelled'], 'boarded': ['completed']}
     require(action in transitions.get(b['status'], []), 'Invalid transition', 409)
     if actor is None:
@@ -237,10 +241,15 @@ def apply_booking_action(c, b, action, actor):
         require(b['owner'] == actor or (action == 'cancelled' and b['passenger'] == actor), 'Not authorised', 403)
     if action in ('accepted','boarded'):
         require(eligible(c, b['vehicle'], b['departure'][:10]) and not blocked(c, b['owner'], b['passenger']), 'Compliance or contact restriction', 409)
+    if action == 'boarded':
+        require(b['boarding_nonce'] and hmac.compare_digest(boarding_code(b['boarding_nonce']), str(pin)), 'Invalid boarding code', 403)
     if action == 'accepted':
         used = scalar(c, "SELECT COALESCE(SUM(seats),0) FROM bookings WHERE trip=? AND status IN ('accepted','boarded','completed')", (b['trip'],))
         require(b['driver_active'] == 1 and b['departure'] > sast_stamp() and b['trip_status'] == 'open' and b['verification'] == 'approved' and b['expiry'] and b['expiry'] >= b['departure'][:10] and used + b['seats'] <= b['capacity'], 'No seats or verification unavailable', 409)
-    c.execute('UPDATE bookings SET status=? WHERE id=?', (action, b['id']))
+    if action == 'accepted':
+        c.execute('UPDATE bookings SET status=?,boarding_nonce=? WHERE id=?', (action,secrets.token_hex(32),b['id']))
+    else:
+        c.execute('UPDATE bookings SET status=? WHERE id=?', (action, b['id']))
     if actor != b['passenger']:
         notify_user(c, b['passenger'], f'Your booking was {action}.', f"#booking/{b['id']}")
     if actor != b['owner']:
@@ -392,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok = False
             require(ok, 'Invalid credentials', 401)
             require(user['active'] != 0, 'Account disabled', 403)
+            if user['role']=='admin' and (strict() or os.getenv('ADMIN_TOTP_SECRET')):
+                require(verify_totp(os.getenv('ADMIN_TOTP_SECRET',''),str(d.get('otp',''))), 'Administrator authentication code required or invalid', 403)
             return self.issue_session(c, user)
         if post and path == '/api/session/renew':
             require(u, 'Sign in required', 401)
@@ -412,6 +423,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(public_trips(c, query))
         if not post and path == '/api/trip':
             return self.reply(trip_detail(c, qint(query, 'id'), uid))
+        if not post and path == '/api/reliability':
+            driver = qint(query,'id')
+            require(c.execute('SELECT id FROM users WHERE id=? AND active=1',(driver,)).fetchone(),'Driver unavailable',404)
+            return self.reply({'completed_trips':scalar(c,"SELECT COUNT(*) FROM trips WHERE uid=? AND status='completed'",(driver,)), 'cancelled_trips':scalar(c,"SELECT COUNT(*) FROM trips WHERE uid=? AND status='cancelled'",(driver,)), 'completed_bookings':scalar(c,"SELECT COUNT(*) FROM bookings b JOIN trips t ON t.id=b.trip WHERE t.uid=? AND b.status='completed'",(driver,))})
         if not post and path == '/api/demand':
             return self.reply(rows(c,"SELECT origin,destination,COUNT(*) AS requests,SUM(seats) AS seats FROM requests WHERE status='open' AND departure>? GROUP BY origin,destination HAVING COUNT(*)>=3 ORDER BY SUM(seats) DESC LIMIT 30",(sast_stamp(),)))
         if not post and path == '/api/requests':
@@ -432,10 +447,13 @@ class Handler(BaseHTTPRequestHandler):
         if post and path == '/api/guest':
             limit('guest:' + ip, 60, 600)
             secret = guest_digest(txt(d, 'secret', 200))
-            b = c.execute('''SELECT b.id,b.status,b.seats,b.total,b.payment,t.origin,t.destination,t.departure,u.name AS driver,u.phone AS driver_phone
+            b = c.execute('''SELECT b.id,b.status,b.seats,b.total,b.payment,b.boarding_nonce,t.origin,t.destination,t.departure,u.name AS driver,u.phone AS driver_phone
               FROM bookings b JOIN trips t ON t.id=b.trip JOIN users u ON u.id=t.uid WHERE b.secret=? AND b.secret_expires>?''', (secret, now())).fetchone()
             if b:
                 data = dict(b)
+                nonce = data.pop('boarding_nonce', None)
+                if data['status']=='accepted' and nonce:
+                    data['boarding_code']=boarding_code(nonce)
                 if data['status'] not in ('accepted', 'boarded', 'completed'):
                     data.pop('driver_phone', None)
                 data['messages'] = message_rows(c, b['id'], None, guest=True)
@@ -682,7 +700,9 @@ class Handler(BaseHTTPRequestHandler):
             c.execute('BEGIN IMMEDIATE')
             b = load_booking(c, num(d, 'id', 1, 2**31))
             require(b, 'Booking not found', 404)
-            apply_booking_action(c, b, txt(d, 'action'), uid)
+            if d.get('action') == 'boarded':
+                limit('boarding:'+str(uid), 15, 600)
+            apply_booking_action(c, b, txt(d, 'action'), uid, d.get('pin',''))
             return self.write(c, {'ok': True})
         if post and path == '/api/request-action':
             action = txt(d, 'action')

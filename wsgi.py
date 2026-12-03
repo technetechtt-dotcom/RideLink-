@@ -6,6 +6,8 @@ from http import HTTPStatus
 from server import Handler, init
 
 if os.getenv("APP_ENV") == "production":
+    if len(os.getenv("BOARDING_SECRET","")) < 32 or not os.getenv("ADMIN_TOTP_SECRET"):
+        raise RuntimeError("Production requires BOARDING_SECRET and ADMIN_TOTP_SECRET")
     if os.getenv("SECURE_COOKIE") != "1":
         raise RuntimeError("Production requires SECURE_COOKIE=1")
     if not os.getenv("DATABASE_URL") and not os.getenv("DB_PATH"):

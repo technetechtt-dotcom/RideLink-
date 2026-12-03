@@ -72,6 +72,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
             for record in c.execute(f'SELECT id,secret FROM {table} WHERE secret_expires IS NULL').fetchall():
                 c.execute(f'UPDATE {table} SET secret=?,secret_expires=? WHERE id=?', (guest_digest(record['secret']), guest_expiry(), record['id']))
         c.execute('DELETE FROM sessions WHERE expires<=?', (now(),))
+        c.execute("CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        c.execute('INSERT OR IGNORE INTO schema_versions VALUES(1,?)', (now(),))
         cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=90)).isoformat()
         c.execute('DELETE FROM notifications WHERE created<?', (cutoff,))
         email = os.getenv('ADMIN_EMAIL')
@@ -275,6 +277,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Permissions-Policy', 'geolocation=(), camera=(), microphone=()')
         self.send_header('Content-Security-Policy', CSP)
+        if os.getenv('SECURE_COOKIE') == '1':
+            self.send_header('Strict-Transport-Security', 'max-age=31536000')
 
     def reply(self, data, status=200, cookie=None):
         if getattr(self, '_sent', False):
@@ -383,6 +387,9 @@ class Handler(BaseHTTPRequestHandler):
             if not u:
                 return self.reply(None)
             return self.reply({'id': u['id'], 'name': u['name'], 'email': u['email'], 'phone': u['phone'], 'role': u['role'], 'unseen': scalar(c, 'SELECT COUNT(*) FROM notifications WHERE uid=? AND seen=0', (uid,))})
+        if not post and path == '/api/health':
+            c.execute('SELECT 1').fetchone()
+            return self.reply({'status': 'ok'})
         if not post and path == '/api/trips':
             return self.reply(public_trips(c, query))
         if not post and path == '/api/trip':
@@ -720,6 +727,8 @@ class Handler(BaseHTTPRequestHandler):
         print('%s - %s' % (self.address_string(), fmt % args), flush=True)
 
 if __name__ == '__main__':
+    if os.getenv('APP_ENV') == 'production':
+        raise SystemExit('Use the WSGI entry point in production')
     init()
     port = int(os.getenv('PORT', '8000'))
     httpd = Server(('0.0.0.0', port), Handler)

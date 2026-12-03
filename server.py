@@ -77,6 +77,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
 ''')
         if not os.getenv('DATABASE_URL'):
             c.executescript("CREATE TABLE IF NOT EXISTS compliance_reviews (vehicle INTEGER NOT NULL REFERENCES vehicles(id), category TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('approved','rejected','not_applicable')), expiry TEXT NOT NULL, reviewer INTEGER NOT NULL REFERENCES users(id), evidence_ref TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY(vehicle,category));\nCREATE TABLE IF NOT EXISTS incidents (ref TEXT PRIMARY KEY, reporter INTEGER NOT NULL REFERENCES users(id), booking INTEGER REFERENCES bookings(id), category TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS user_blocks (blocker INTEGER NOT NULL REFERENCES users(id), blocked INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, PRIMARY KEY(blocker,blocked), CHECK(blocker<>blocked));\nCREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status,created);\nCREATE INDEX IF NOT EXISTS idx_demand_routes ON requests(status,departure,origin,destination);\n")
+        if not os.getenv('DATABASE_URL'):
+            c.executescript("CREATE TABLE IF NOT EXISTS saved_routes(uid INTEGER NOT NULL REFERENCES users(id), origin TEXT NOT NULL, destination TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(uid,origin,destination));\nCREATE TABLE IF NOT EXISTS route_alerts(uid INTEGER NOT NULL REFERENCES users(id), trip INTEGER NOT NULL REFERENCES trips(id), PRIMARY KEY(uid,trip));\nCREATE INDEX IF NOT EXISTS idx_saved_routes ON saved_routes(origin,destination);\n")
         ensure_column(c, 'bookings', 'boarding_nonce', 'TEXT')
         ensure_column(c, 'users', 'active', 'INTEGER NOT NULL DEFAULT 1')
         ensure_column(c, 'trips', 'request_id', 'INTEGER')
@@ -553,6 +555,22 @@ class Handler(BaseHTTPRequestHandler):
             c.execute('UPDATE incidents SET status=? WHERE ref=?',(status,ref))
             c.execute('INSERT INTO audits(uid,action,target,created) VALUES(?,?,?,?)',(uid,'incident:'+ref+':'+status,0,now()))
             return self.write(c,{'ok':True})
+        if not post and path == '/api/saved-routes':
+            return self.reply(rows(c,'SELECT origin,destination,created FROM saved_routes WHERE uid=? ORDER BY created DESC',(uid,)))
+        if post and path == '/api/saved-route':
+            origin,dest=txt(d,'origin',100).casefold(),txt(d,'destination',100).casefold()
+            require(origin!=dest,'Origin and destination must differ',400)
+            action=txt(d,'action')
+            require(action in ('save','remove'),'Invalid action',400)
+            if action=='save':
+                require(scalar(c,'SELECT COUNT(*) FROM saved_routes WHERE uid=?',(uid,))<50,'Maximum 50 saved routes',409)
+                c.execute('INSERT OR IGNORE INTO saved_routes VALUES(?,?,?,?)',(uid,origin,dest,now()))
+            else:
+                c.execute('DELETE FROM saved_routes WHERE uid=? AND origin=? AND destination=?',(uid,origin,dest))
+            return self.write(c,{'ok':True})
+        if not post and path == '/api/operator-insights':
+            trips=rows(c,"SELECT t.id,t.origin,t.destination,t.departure,t.seats,t.price,t.status,COALESCE((SELECT SUM(b.seats) FROM bookings b WHERE b.trip=t.id AND b.status IN ('accepted','boarded','completed')),0) AS reserved,COALESCE((SELECT SUM(b.total) FROM bookings b WHERE b.trip=t.id AND b.payment='recorded' AND b.status!='cancelled'),0) AS receipts,COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE e.trip=t.id),0) AS costs FROM trips t WHERE t.uid=? ORDER BY t.departure DESC LIMIT 100",(uid,))
+            return self.reply({'trips':trips,'demand':rows(c,"SELECT origin,destination,COUNT(*) AS requests,SUM(seats) AS seats FROM requests WHERE status='open' AND departure>? GROUP BY origin,destination HAVING COUNT(*)>=3 ORDER BY SUM(seats) DESC LIMIT 30",(sast_stamp(),))})
         if not post and path == '/api/dashboard':
             return self.reply({
                 'vehicles': rows(c, 'SELECT * FROM vehicles WHERE uid=?', (uid,)),
@@ -604,6 +622,8 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE support SET name='Deleted user',email='' WHERE uid=?", (uid,))
             c.execute('DELETE FROM notifications WHERE uid=?', (uid,))
             c.execute('DELETE FROM user_blocks WHERE blocker=? OR blocked=?',(uid,uid))
+            c.execute('DELETE FROM route_alerts WHERE uid=?',(uid,))
+            c.execute('DELETE FROM saved_routes WHERE uid=?',(uid,))
             salt = secrets.token_hex(16)
             c.execute("UPDATE users SET name='Deleted user', email=?, phone='', salt=?, pw=?, active=0 WHERE id=?", (f'deleted-{uid}@users.invalid', salt, hashpw(secrets.token_urlsafe(32), salt), uid))
             c.execute('DELETE FROM sessions WHERE uid=?', (uid,))
@@ -691,6 +711,10 @@ class Handler(BaseHTTPRequestHandler):
                 require(seats >= req['seats'] and num(d, 'price', 0, 10000000) <= req['budget'], 'Offer must meet requested seats and budget', 400)
                 require(req['origin'].casefold() == origin.casefold() and req['destination'].casefold() == dest.casefold(), 'Use the same towns as the request', 400)
             cur = c.execute('INSERT INTO trips(uid,vehicle,origin,destination,departure,seats,price,notes,request_id) VALUES(?,?,?,?,?,?,?,?,?)', (uid, vehicle['id'], origin, dest, dep, seats, num(d, 'price', 0, 10000000), block(d, 'notes', 1000, required=False), req_id))
+            for watcher in rows(c,'SELECT sr.uid FROM saved_routes sr JOIN users u ON u.id=sr.uid WHERE sr.origin=? AND sr.destination=? AND sr.uid<>? AND u.active=1',(origin.casefold(),dest.casefold(),uid)):
+                if not blocked(c,watcher['uid'],uid):
+                    c.execute('INSERT OR IGNORE INTO route_alerts VALUES(?,?)',(watcher['uid'],cur.lastrowid))
+                    notify_user(c,watcher['uid'],'A journey is available on a saved route.',f"#trip/{cur.lastrowid}")
             if req_id:
                 c.execute("UPDATE requests SET status='matched', trip=? WHERE id=?", (cur.lastrowid, req_id))
                 req = c.execute('SELECT uid FROM requests WHERE id=?', (req_id,)).fetchone()
